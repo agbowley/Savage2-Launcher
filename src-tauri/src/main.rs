@@ -40,6 +40,102 @@ use tauri::{AppHandle, Manager, CustomMenuItem, SystemTray, SystemTrayMenu, Syst
 use utils::{clear_folder, CancelToken};
 use window_shadows::set_shadow;
 
+// ── WebView2 crash watchdog ────────────────────────────────────────
+// Some users hit a STATUS_STACK_BUFFER_OVERRUN error page from WebView2
+// at launch when the renderer cache/profile under
+// `%LOCALAPPDATA%\<bundle identifier>\EBWebView` is corrupted.
+//
+// A marker file is written on startup (in `.setup()`, i.e. only in the
+// surviving instance after the single-instance check) and removed by the
+// frontend once it has loaded successfully. If the marker is still
+// present at the next launch, the previous run never reached a healthy
+// state, so WebView2's caches are deleted before the webview starts.
+// After two consecutive unhealthy launches the whole EBWebView profile
+// is deleted (this signs the user out and clears web storage).
+#[cfg(target_os = "windows")]
+mod webview2_watchdog {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const BUNDLE_IDENTIFIER: &str = "net.savage2.launcher";
+    const MARKER_FILE: &str = "webview2_unhealthy";
+
+    /// Unhealthy-launch count carried from `cleanup()` (pre-webview) to
+    /// `mark_unhealthy()` (setup), so escalation survives across the two.
+    static UNHEALTHY_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    fn data_dir() -> Option<PathBuf> {
+        directories::BaseDirs::new()
+            .map(|d| d.data_local_dir().join(BUNDLE_IDENTIFIER))
+    }
+
+    /// Runs at the very start of `main()`, before the webview exists.
+    /// If the previous launch never became healthy, delete stale WebView2
+    /// caches; on repeated failures delete the entire EBWebView profile.
+    pub fn cleanup() {
+        let Some(dir) = data_dir() else { return };
+        let marker = dir.join(MARKER_FILE);
+        // No marker = previous run was healthy, nothing to do.
+        let Ok(raw) = fs::read_to_string(&marker) else { return };
+        let count = raw.trim().parse::<u32>().unwrap_or(0) + 1;
+
+        let ebwebview = dir.join("EBWebView");
+        if count >= 2 {
+            // Repeated crashes: caches were not enough, wipe the profile.
+            let _ = fs::remove_dir_all(&ebwebview);
+            UNHEALTHY_COUNT.store(0, Ordering::SeqCst);
+        } else {
+            // First crash: delete renderer caches only (no data loss).
+            for sub in [
+                "Default/Cache",
+                "Default/Code Cache",
+                "Default/GPUCache",
+                "Default/DawnGraphiteCache",
+                "Default/DawnWebGPUCache",
+                "Default/Service Worker/CacheStorage",
+                "Default/Service Worker/ScriptCache",
+                "ShaderCache",
+                "GrShaderCache",
+                "GraphiteDawnCache",
+            ] {
+                let _ = fs::remove_dir_all(ebwebview.join(sub));
+            }
+            UNHEALTHY_COUNT.store(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Called from `.setup()` (only reached by the instance that survives
+    /// the single-instance check). Arms the watchdog for this run.
+    pub fn mark_unhealthy() {
+        if let Some(dir) = data_dir() {
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::write(
+                dir.join(MARKER_FILE),
+                UNHEALTHY_COUNT.load(Ordering::SeqCst).to_string(),
+            );
+        }
+    }
+
+    /// Called via the `webview_healthy` command once the frontend has
+    /// loaded successfully. Disarms the watchdog.
+    pub fn mark_healthy() {
+        if let Some(dir) = data_dir() {
+            let _ = fs::remove_file(dir.join(MARKER_FILE));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+fn webview_healthy() {
+    webview2_watchdog::mark_healthy();
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+fn webview_healthy() {}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub download_location: String,
@@ -1234,6 +1330,12 @@ fn main() {
         }
     }
 
+    // ── WebView2 crash watchdog: cleanup pass ───────────────────────
+    // Must run before the webview is created so a corrupted EBWebView
+    // cache/profile from a previous crashed run can be removed in time.
+    #[cfg(target_os = "windows")]
+    webview2_watchdog::cleanup();
+
     // ── Set AUMID ────────────────────────────────────────────────────
     // Tell Windows this process belongs to "Savage 2 Launcher" so that
     // toast notifications show the correct app name and icon.
@@ -1378,6 +1480,7 @@ fn main() {
             set_updating_launcher,
             show_notification,
             set_locale,
+            webview_healthy,
 
             // Mod management
             mods::get_mods_dir,
@@ -1424,6 +1527,19 @@ fn main() {
         .setup(|app| {
             let window = app.get_window("main").unwrap();
             let _ = set_shadow(&window, true);
+
+            #[cfg(target_os = "windows")]
+            {
+                // Arm the WebView2 crash watchdog for this run. The frontend
+                // disarms it via `webview_healthy` once it has loaded.
+                webview2_watchdog::mark_unhealthy();
+
+                // Log the runtime version to help support correlate crashes.
+                match wry::webview::webview_version() {
+                    Ok(version) => log::info!("WebView2 runtime version: {version}"),
+                    Err(e) => log::warn!("Could not determine WebView2 runtime version: {e}"),
+                }
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

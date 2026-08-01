@@ -2,6 +2,19 @@
 
 This file tracks accepted follow-up work and known limitations that are not blocking the current release.
 
+## WebView2 STATUS_STACK_BUFFER_OVERRUN at Launch (Windows)
+
+Some users see a WebView2 error page with `STATUS_STACK_BUFFER_OVERRUN` when launching the app. This is a WebView2 renderer crash, usually caused by a corrupted `EBWebView` user-data folder, a broken WebView2 Runtime install, or third-party software injecting into the renderer (overlays, antivirus).
+
+A startup watchdog auto-repairs the corrupted profile case: renderer caches are cleared after one unhealthy launch, and the full `EBWebView` profile after repeated unhealthy launches. The runtime version is logged at startup for diagnostics.
+
+Details, manual repair steps, and diagnostics checklist:
+- `docs/webview2-stack-buffer-overrun.md`
+
+Relevant code:
+- `src-tauri/src/main.rs` (`webview2_watchdog` module, `webview_healthy` command)
+- `src/components/LoadingScreen/index.tsx` (healthy signal)
+
 ## Matches Page Scalability
 
 ### Map Filter Builds From Full Match History

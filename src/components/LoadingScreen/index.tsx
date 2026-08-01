@@ -27,6 +27,10 @@ const LoadingScreen: React.FC<Props> = (props: Props) => {
                 const start = Date.now();
                 await invoke("init");
 
+                // Tell the Rust side the webview loaded successfully.
+                // This disarms the WebView2 crash watchdog (Windows).
+                invoke("webview_healthy").catch(() => {});
+
                 // Ensure the loading bar animation (1s) finishes before hiding
                 const elapsed = Date.now() - start;
                 const remaining = Math.max(1000 - elapsed, 0);

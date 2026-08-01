@@ -4459,6 +4459,7 @@ dependencies = [
  "tokio",
  "urlencoding",
  "window-shadows",
+ "wry",
  "zip-extract",
 ]
 
