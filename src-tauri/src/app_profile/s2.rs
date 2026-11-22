@@ -949,6 +949,9 @@ impl AppProfile for S2AppProfile {
             return Err("CANCELLED".into());
         }
 
+        // A sealed publication promises that every manifest entry is available.
+        let pinned = manifest_url.contains("/releases/");
+
         // --- 2. Check only manifest files and build a diff ---
         let _ = app.emit_all("progress_info", ProgressPayload {
             state: "checking".to_string(),
@@ -977,6 +980,10 @@ impl AppProfile for S2AppProfile {
 
         // If nothing needs downloading, we're already up to date
         if to_download.is_empty() {
+            if pinned {
+                std::fs::write(game_folder.join("manifest.json"), &manifest_text)
+                    .map_err(|e| format!("Failed to save verified manifest: {}", e))?;
+            }
             return Ok(PatchResult::default());
         }
 
@@ -1032,7 +1039,7 @@ impl AppProfile for S2AppProfile {
             match download_result {
                 Ok(()) => {}
                 Err(e) if e == "CANCELLED" => return Err(e),
-                Err(e) if e.starts_with("FILE_UNAVAILABLE:") => {
+                Err(e) if !pinned && e.starts_with("FILE_UNAVAILABLE:") => {
                     eprintln!("[patch_update] Skipping `{}` — file not available on server ({})",
                         rel_path, e);
                     skipped.push(rel_path.clone());
@@ -1047,6 +1054,9 @@ impl AppProfile for S2AppProfile {
             let expected_hash = &manifest.files[rel_path].sha256;
             if &actual_hash != expected_hash {
                 let _ = std::fs::remove_file(&temp_file);
+                if pinned {
+                    return Err(format!("Snapshot file failed SHA-256 verification: {}", rel_path));
+                }
                 // Hash mismatch — the server copy may be stale/corrupt.
                 // Skip rather than aborting the entire update.
                 eprintln!(
@@ -1089,7 +1099,10 @@ impl AppProfile for S2AppProfile {
 
         // Save the manifest locally so uninstall can use it as a fallback
         let manifest_path = game_folder.join("manifest.json");
-        let _ = std::fs::write(&manifest_path, &manifest_text);
+        let saved = std::fs::write(&manifest_path, &manifest_text);
+        if pinned {
+            saved.map_err(|e| format!("Failed to save verified manifest: {}", e))?;
+        }
 
         // Ensure game binaries have executable permissions after patching (Unix only)
         #[cfg(unix)]

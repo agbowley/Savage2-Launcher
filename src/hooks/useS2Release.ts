@@ -1,4 +1,6 @@
 import { useMemo } from "react";
+import { fetch, ResponseType } from "@tauri-apps/api/http";
+import { launcherTarget } from "../utils/launcherSnapshot";
 import { OsType } from "@tauri-apps/api/os";
 
 export type ReleaseChannels = "stable" | "nightly" | "legacy";
@@ -169,3 +171,14 @@ export const getS2ReleaseDownload = (releaseData: ReleaseData, platformType: OsT
 
     throw new Error(`Platform "${platformType}" is not supported for release "${releaseData.tag_name}"!`);
 };
+
+// Windows hosts the release-wide discovery record, including for Linux installs.
+export async function resolveS2Release(release: ExtendedReleaseData, platform: OsType) {
+    const manifestUrl = getS2ManifestUrl(release, platform);
+    const downloadUrl = getS2ReleaseDownload(release, platform);
+    if (release.channel === "legacy") return launcherTarget(manifestUrl, downloadUrl);
+
+    const pointer = new URL("release.json", release.version_url).href;
+    return launcherTarget(manifestUrl, downloadUrl,
+        () => fetch<string>(pointer, { method: "GET", responseType: ResponseType.Text }));
+}

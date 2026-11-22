@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ExtendedReleaseData, getS2ManifestUrl, getS2ReleaseDownload, ReleaseChannels } from "./useS2Release";
+import { ExtendedReleaseData, getS2ManifestUrl, resolveS2Release, ReleaseChannels } from "./useS2Release";
 import { invoke } from "@tauri-apps/api/tauri";
 import { type } from "@tauri-apps/api/os";
 import { open } from "@tauri-apps/api/dialog";
@@ -333,6 +333,55 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
         };
     }
 
+    const rememberInstalledVersion = async (version: string | null) => {
+        if (!version) return;
+        try {
+            await invoke("save_installed_version", { appName: "Savage 2", profile, version });
+        } catch (e) {
+            console.error("Failed to save installed version:", e);
+        }
+        setInstalledVersion(version);
+    };
+
+    const repairFiles = async (channel: ReleaseChannels, target: Awaited<ReturnType<typeof resolveS2Release>>) => {
+        setState(S2States.REPAIRING);
+        const task = new S2PatchUpdate(target.manifestUrl, channel, profile, () => {});
+        await new Promise<void>((resolve, reject) => {
+            task.onFinish = resolve;
+            task.onError = reject;
+            task.onCancel = () => reject("CANCELLED");
+            addTask(task);
+        });
+        await rememberInstalledVersion(target.version);
+        useDownloadHistory.getState().addEntry({
+            game: "Savage 2",
+            channel,
+            type: "repair",
+            version: target.version ?? installedVersion,
+            previousVersion: null,
+            repairedFiles: task.repairedFiles,
+        });
+        setVerificationWarning(task.skippedFiles.length > 0);
+        return task.skippedFiles;
+    };
+
+    const verifyBeforeLaunch = async (release: ExtendedReleaseData) => {
+        let target: Awaited<ReturnType<typeof resolveS2Release>>;
+        try {
+            target = await resolveS2Release(release, await type());
+            const needsRepair = await invoke<boolean>("verify_files", {
+                appName: "Savage 2", profile, manifestUrl: target.manifestUrl,
+            });
+            if (!needsRepair) return;
+        } catch (e) {
+            // Keep offline play available when the fileserver can't be reached.
+            console.warn("File verification failed, launching anyway:", e);
+            return;
+        }
+        await repairFiles(release.channel, target);
+        setState(S2States.LOADING);
+    };
+
     const play = async (skipVerification?: boolean) => {
         if (!releaseData) return;
 
@@ -352,64 +401,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
         setState(S2States.LOADING);
 
         try {
-            // Verify game files against the manifest before launching.
-            // If any files are missing or corrupted, repair them first.
-            const platformType = await type();
-            const manifestUrl = !skipVerification ? getS2ManifestUrl(releaseData, platformType) : null;
-            if (manifestUrl) {
-                let needsRepair = false;
-                try {
-                    needsRepair = await invoke("verify_files", {
-                        appName: "Savage 2",
-                        profile,
-                        manifestUrl
-                    }) as boolean;
-                } catch (e) {
-                    // If verification fails (e.g. no network), skip and launch anyway
-                    console.warn("File verification failed, launching anyway:", e);
-                }
-
-                if (needsRepair) {
-                    // Files need repair — route through the task queue so
-                    // progress is visible in the downloads list.
-                    setState(S2States.REPAIRING);
-
-                    const repairTask = new S2PatchUpdate(
-                        manifestUrl,
-                        releaseData.channel,
-                        profile,
-                        () => {}
-                    );
-
-                    await new Promise<void>((resolve, reject) => {
-                        repairTask.onFinish = () => resolve();
-                        repairTask.onError = (err) => reject(err);
-                        repairTask.onCancel = () => reject("CANCELLED");
-                        addTask(repairTask);
-                    });
-
-                    // Log repair to download history
-                    useDownloadHistory.getState().addEntry({
-                        game: "Savage 2",
-                        channel: releaseData.channel,
-                        type: "repair",
-                        version: installedVersion,
-                        previousVersion: null,
-                        repairedFiles: repairTask.repairedFiles,
-                    });
-
-                    // If any files were skipped during repair, show a warning
-                    // but still allow launching.
-                    if (repairTask.skippedFiles.length > 0) {
-                        setVerificationWarning(true);
-                        console.warn("Repair completed with skipped files:", repairTask.skippedFiles);
-                    } else {
-                        setVerificationWarning(false);
-                    }
-
-                    setState(S2States.LOADING);
-                }
-            }
+            if (!skipVerification) await verifyBeforeLaunch(releaseData);
 
             const { msPassword: pw, user: authUser } = useAuthStore.getState();
             const { autoLogin } = useToastStore.getState();
@@ -470,56 +462,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                 console.warn("MS pre-validation failed:", e);
                 showToast(i18n.t("servers_auth_warning", { ns: "launch" }), "warning");
             }
-            // Verify game files before launching, same as play()
-            const platformType = await type();
-            const manifestUrl = getS2ManifestUrl(releaseData, platformType);
-            if (manifestUrl) {
-                let needsRepair = false;
-                try {
-                    needsRepair = await invoke("verify_files", {
-                        appName: "Savage 2",
-                        profile,
-                        manifestUrl
-                    }) as boolean;
-                } catch (e) {
-                    console.warn("File verification failed, launching anyway:", e);
-                }
-
-                if (needsRepair) {
-                    setState(S2States.REPAIRING);
-
-                    const repairTask = new S2PatchUpdate(
-                        manifestUrl,
-                        releaseData.channel,
-                        profile,
-                        () => {}
-                    );
-
-                    await new Promise<void>((resolve, reject) => {
-                        repairTask.onFinish = () => resolve();
-                        repairTask.onError = (err) => reject(err);
-                        repairTask.onCancel = () => reject("CANCELLED");
-                        addTask(repairTask);
-                    });
-
-                    useDownloadHistory.getState().addEntry({
-                        game: "Savage 2",
-                        channel: releaseData.channel,
-                        type: "repair",
-                        version: installedVersion,
-                        previousVersion: null,
-                        repairedFiles: repairTask.repairedFiles,
-                    });
-
-                    if (repairTask.skippedFiles.length > 0) {
-                        setVerificationWarning(true);
-                    } else {
-                        setVerificationWarning(false);
-                    }
-
-                    setState(S2States.LOADING);
-                }
-            }
+            await verifyBeforeLaunch(releaseData);
 
             await invoke("launch", {
                 appName: "Savage 2",
@@ -601,40 +544,29 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
 
         try {
             const platformType = await type();
-            const downloadUrl = getS2ReleaseDownload(releaseData, platformType);
-            const manifestUrl = getS2ManifestUrl(releaseData, platformType);
+            const target = await resolveS2Release(releaseData, platformType);
+            const { downloadUrl, manifestUrl } = target;
+            const downloadVersion = target.version ?? latestVersion;
 
             const onSuccess = async () => {
-                // Save the remote version as the installed version after successful download
-                if (latestVersion) {
-                    try {
-                        await invoke("save_installed_version", {
-                            appName: "Savage 2",
-                            profile,
-                            version: latestVersion
-                        });
-                    } catch (e) {
-                        console.error("Failed to save installed version:", e);
-                    }
-                }
+                await rememberInstalledVersion(downloadVersion);
 
                 // Log to download history
                 useDownloadHistory.getState().addEntry({
                     game: "Savage 2",
                     channel: releaseData.channel,
                     type: gameExists ? "update" : "install",
-                    version: latestVersion,
+                    version: downloadVersion,
                     previousVersion: gameExists ? previousVersion : null,
                 });
 
                 // Toast
                 showToast(
                     gameExists ? i18n.t("update_complete") : i18n.t("install_complete"),
-                    i18n.t("savage2_update_body", { name: getTranslatedChannelName(releaseData.channel), version: latestVersion ?? "" })
+                    i18n.t("savage2_update_body", { name: getTranslatedChannelName(releaseData.channel), version: downloadVersion ?? "" })
                 );
 
                 setState(S2States.AVAILABLE);
-                setInstalledVersion(latestVersion);
             };
 
             const onError = async () => {
@@ -790,48 +722,14 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
 
         try {
             const platformType = await type();
-            const manifestUrl = getS2ManifestUrl(releaseData, platformType);
-            if (!manifestUrl) {
-                setState(S2States.AVAILABLE);
-                return;
-            }
-
-            // Run a full patch_update which will hash-check all files
-            // and re-download any that are missing or mismatched.
-            setState(S2States.REPAIRING);
-
-            const repairTask = new S2PatchUpdate(
-                manifestUrl,
-                releaseData.channel,
-                profile,
-                () => {}
-            );
-
-            await new Promise<void>((resolve, reject) => {
-                repairTask.onFinish = () => resolve();
-                repairTask.onError = (err) => reject(err);
-                repairTask.onCancel = () => reject("CANCELLED");
-                addTask(repairTask);
-            });
-
-            // Log repair to download history
-            useDownloadHistory.getState().addEntry({
-                game: "Savage 2",
-                channel: releaseData.channel,
-                type: "repair",
-                version: installedVersion,
-                previousVersion: null,
-                repairedFiles: repairTask.repairedFiles,
-            });
-
-            if (repairTask.skippedFiles.length > 0) {
-                setVerificationWarning(true);
+            const target = await resolveS2Release(releaseData, platformType);
+            const skipped = await repairFiles(releaseData.channel, target);
+            if (skipped.length > 0) {
                 showToast(
                     i18n.t("verification_warning_toast"),
-                    i18n.t("files_not_verified", { count: repairTask.skippedFiles.length })
+                    i18n.t("files_not_verified", { count: skipped.length })
                 );
             } else {
-                setVerificationWarning(false);
                 showToast(
                     i18n.t("verification_complete"),
                     i18n.t("all_files_verified_success")
