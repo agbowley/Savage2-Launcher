@@ -1,6 +1,6 @@
 [package]
 name = "s2_launcher"
-version = "1.2.3"
+version = "1.2.4"
 description = "Savage 2 launcher"
 authors = ["Savage 2"]
 license = ""
@@ -38,6 +38,7 @@ reqwest = { version = "0.12", features = ["stream"] }
 futures-util = "0.3"
 zip-extract = "0.1.2"
 tar = "0.4"
+tempfile = "3"
 flate2 = "1.0"
 directories = "5.0.1"
 sevenz-rust = { version = "0.4.3", features = ["aes256"] }

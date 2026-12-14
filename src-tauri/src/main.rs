@@ -276,6 +276,7 @@ fn init(state: tauri::State<State>) -> Result<(), String> {
             .unwrap_or_else(|| default_profile_folder(&state_guard.local_data_dir, profile));
 
         let app_profile = S2AppProfile {
+            beta: profile == "beta",
             root_folder,
             temp_folder: state_guard.temp_folder.clone(),
         };
@@ -330,6 +331,7 @@ fn create_app_profile(
 
     Ok(match app_name.as_str() {
         "Savage 2" => Box::new(S2AppProfile {
+            beta: profile == "beta",
             root_folder,
             temp_folder: state_guard.temp_folder.clone(),
         }),
@@ -773,11 +775,24 @@ fn reveal_folder(
 }
 
 #[tauri::command(async)]
+fn get_beta_snapshot(state: tauri::State<'_, State>) -> Result<Option<String>, String> {
+    let path = create_app_profile("Savage 2".into(), &state, "beta".into())?.get_install_path()?;
+    Ok(app_profile::beta::receipt(std::path::Path::new(&path))
+        .and_then(|r| r["snapshot"].as_str().map(str::to_owned)))
+}
+
+#[tauri::command(async)]
 fn get_installed_version(
     state: tauri::State<'_, State>,
     _app_name: String,
     profile: String
 ) -> Result<Option<String>, String> {
+    if profile == "beta" {
+        let path = create_app_profile("Savage 2".into(), &state, profile.clone())?.get_install_path()?;
+        if let Some(record) = app_profile::beta::receipt(std::path::Path::new(&path)) {
+            if let Some(version) = record["version"].as_str() { return Ok(Some(version.to_owned())); }
+        }
+    }
     let state_guard = state.0.read().unwrap();
     Ok(state_guard.settings.profile_versions
         .get(&profile)
@@ -821,6 +836,12 @@ fn detect_installed_version(
     app_name: String,
     profile: String
 ) -> Result<Option<String>, String> {
+    if profile == "beta" {
+        let path = create_app_profile(app_name.clone(), &state, profile.clone())?.get_install_path()?;
+        if let Some(record) = app_profile::beta::receipt(std::path::Path::new(&path)) {
+            if let Some(version) = record["version"].as_str() { return Ok(Some(version.to_owned())); }
+        }
+    }
     // First check if we already have a cached version in settings
     {
         let state_guard = state.0.read().unwrap();
@@ -1459,6 +1480,7 @@ fn main() {
             launch,
             stop_game,
             reveal_folder,
+            get_beta_snapshot,
             get_installed_version,
             get_install_path,
             read_local_changelog,

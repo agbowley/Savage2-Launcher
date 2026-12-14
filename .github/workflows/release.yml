@@ -51,6 +51,9 @@ jobs:
       - name: Run ESLint
         run: npm run lint:nofix
 
+      - name: Check game release selection
+        run: node --test tools/launcher-snapshot.test.mjs
+
   # -----------------------------------------------------------
   #  Build matrix – one job per platform / architecture
   # -----------------------------------------------------------
@@ -194,7 +197,7 @@ jobs:
   #  Create GitHub Release with all platform artifacts
   # -----------------------------------------------------------
   release:
-    needs: build
+    needs: [build, lint]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -232,7 +235,7 @@ jobs:
   #  Deploy to NA2 fileserver via Tailscale (v* tags only)
   # -----------------------------------------------------------
   deploy:
-    needs: build
+    needs: [build, lint]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 

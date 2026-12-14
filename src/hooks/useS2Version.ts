@@ -1,3 +1,4 @@
+import { newerSnapshot } from "../utils/launcherSnapshot";
 import { useEffect, useRef, useState } from "react";
 import { ExtendedReleaseData, getS2ManifestUrl, resolveS2Release, ReleaseChannels } from "./useS2Release";
 import { invoke } from "@tauri-apps/api/tauri";
@@ -114,6 +115,18 @@ async function getOutdatedMods(profile: string): Promise<OutdatedModEntry[]> {
     }
 }
 
+async function readReleaseStatus(release: ExtendedReleaseData) {
+    if (release.tag_name === "beta") {
+        const target = await resolveS2Release(release, await type());
+        if (target.version) {
+            const installed = await invoke<string | null>("get_beta_snapshot");
+            return { version: target.version, update: newerSnapshot(installed, target.snapshot) ? target.snapshot : null };
+        }
+    }
+    const version = await invoke<string>("fetch_remote_version", { versionUrl: release.version_url });
+    return { version, update: null };
+}
+
 export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profileName: ReleaseChannels): S2Version => {
     const profile = releaseData?.tag_name || profileName;
     const { state, setState } = useS2State(`${releaseData?.name}-${profileName}`);
@@ -122,6 +135,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
 
     const cached = versionCache.get(profile);
     const [installedVersion, setInstalledVersion] = useState<string | null>(cached?.installedVersion ?? null);
+    const [snapshotUpdate, setSnapshotUpdate] = useState<string | null>(null);
     const [latestVersion, setLatestVersion] = useState<string | null>(cached?.latestVersion ?? null);
     const [installPath, setInstallPath] = useState<string | null>(cached?.installPath ?? null);
     const [downloadLocation, setDownloadLocation] = useState<string | null>(cached?.downloadLocation ?? null);
@@ -134,8 +148,12 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
 
     // Fetch installed version, remote version, and install path on mount / after state changes
     useEffect(() => {
+        let stale = false;
         (async () => {
             if (!releaseData) return;
+
+            if (state === S2States.DOWNLOADING || state === S2States.UPDATING ||
+                state === S2States.REPAIRING || state === S2States.UNINSTALLING) return;
 
             // Track fetched values locally so we can write them all to cache at the end
             let fetchedVersion: string | null = cached?.installedVersion ?? null;
@@ -150,6 +168,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                     profile
                 }) as string | null;
 
+                if (stale) return;
                 fetchedVersion = version;
                 setInstalledVersion(version);
 
@@ -158,6 +177,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                     appName: "Savage 2",
                     profile
                 }) as string;
+                if (stale) return;
                 fetchedPath = path;
                 setInstallPath(path);
 
@@ -166,6 +186,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                     const profileLocation = await invoke("get_profile_location", {
                         profile
                     }) as string;
+                    if (stale) return;
                     fetchedLocation = profileLocation || null;
                     setDownloadLocation(fetchedLocation);
                 } catch {
@@ -174,9 +195,9 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
 
                 // Fetch remote latest version
                 try {
-                    const remoteVersion = await invoke("fetch_remote_version", {
-                        versionUrl: releaseData.version_url
-                    }) as string;
+                    const { version: remoteVersion, update } = await readReleaseStatus(releaseData);
+                    if (stale) return;
+                    setSnapshotUpdate(update);
                     fetchedLatest = remoteVersion;
                     setLatestVersion(remoteVersion);
                 } catch (e) {
@@ -190,6 +211,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                         const lastModified = await invoke("fetch_last_modified", {
                             url: firstAsset.download_url
                         }) as string | null;
+                        if (stale) return;
                         if (lastModified) {
                             fetchedDate = lastModified;
                             setReleaseDate(lastModified);
@@ -202,6 +224,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                 console.error("Failed to get installed version info:", e);
             }
 
+            if (stale) return;
             // Update the cache so next mount is instant
             versionCache.set(profile, {
                 installedVersion: fetchedVersion,
@@ -211,11 +234,14 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                 releaseDate: fetchedDate,
             });
         })();
+        return () => { stale = true; };
     }, [releaseData, state]);
 
     useEffect(() => {
+        let stale = false;
         (async () => {
             if (!releaseData) return;
+            if (state === S2States.ERROR) return;
             // Skip if we're in a transient state (downloading, playing, etc.)
             if (state === S2States.DOWNLOADING || state === S2States.UPDATING || state === S2States.REPAIRING || state === S2States.UNINSTALLING || state === S2States.PLAYING || state === S2States.LOADING) return;
 
@@ -225,12 +251,14 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                     profile
                 });
 
+                if (stale) return;
                 if (!exists) {
                     setState(S2States.NEW_UPDATE);
-                } else if (installedVersion && latestVersion && installedVersion !== latestVersion) {
+                } else if (installedVersion && latestVersion && (installedVersion !== latestVersion || snapshotUpdate)) {
                     setState(S2States.UPDATE_AVAILABLE);
-                    if (lastNotifiedVersion.current !== latestVersion) {
-                        lastNotifiedVersion.current = latestVersion;
+                    const notification = snapshotUpdate ?? latestVersion;
+                    if (lastNotifiedVersion.current !== notification) {
+                        lastNotifiedVersion.current = notification;
                         showToast(
                             i18n.t("update_available_toast"),
                             i18n.t("savage2_update_body", { name: getTranslatedChannelName(releaseData.channel), version: latestVersion })
@@ -240,11 +268,13 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                     setState(S2States.AVAILABLE);
                 }
             } catch (e) {
+                if (stale) return;
                 console.error("Failed to check if game exists:", e);
                 setState(S2States.NEW_UPDATE);
             }
         })();
-    }, [releaseData, installedVersion, latestVersion]);
+        return () => { stale = true; };
+    }, [releaseData, installedVersion, latestVersion, snapshotUpdate, state]);
 
     // Sync the tray "Play" submenu item enabled state with install status
     useEffect(() => {
@@ -281,33 +311,24 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
 
         const POLL_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 
+        let stale = false;
         const poll = async () => {
             // Only poll when the game is installed and idle
             if (state !== S2States.AVAILABLE) return;
 
             try {
-                const remoteVersion = await invoke("fetch_remote_version", {
-                    versionUrl: releaseData.version_url
-                }) as string;
-
-                if (installedVersion && remoteVersion && installedVersion !== remoteVersion) {
-                    setLatestVersion(remoteVersion);
-                    setState(S2States.UPDATE_AVAILABLE);
-                    if (lastNotifiedVersion.current !== remoteVersion) {
-                        lastNotifiedVersion.current = remoteVersion;
-                        showToast(
-                            i18n.t("update_available_toast"),
-                            i18n.t("savage2_update_body", { name: getTranslatedChannelName(releaseData.channel), version: remoteVersion })
-                        );
-                    }
-                }
+                const { version, update } = await readReleaseStatus(releaseData);
+                if (stale) return;
+                // The existence effect owns state transitions and deduplicates notifications.
+                setSnapshotUpdate(update);
+                setLatestVersion(version);
             } catch (e) {
                 // Silently ignore poll failures (no network, etc.)
             }
         };
 
         const interval = setInterval(poll, POLL_INTERVAL_MS);
-        return () => clearInterval(interval);
+        return () => { stale = true; clearInterval(interval); };
     }, [releaseData, state, installedVersion]);
 
     if (!releaseData) {
@@ -340,6 +361,8 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
         } catch (e) {
             console.error("Failed to save installed version:", e);
         }
+        setSnapshotUpdate(null);
+        setLatestVersion(version);
         setInstalledVersion(version);
     };
 
@@ -695,15 +718,14 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
             setInstalledVersion(detected);
 
             // Fetch the latest remote version
-            const remote = await invoke("fetch_remote_version", {
-                versionUrl: releaseData.version_url
-            }) as string;
+            const { version: remote, update } = await readReleaseStatus(releaseData);
+            setSnapshotUpdate(update);
 
             setLatestVersion(remote);
 
             if (!detected) {
                 setState(S2States.NEW_UPDATE);
-            } else if (detected !== remote) {
+            } else if (detected !== remote || update) {
                 setState(S2States.UPDATE_AVAILABLE);
             } else {
                 setState(S2States.AVAILABLE);
@@ -783,7 +805,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                 });
                 if (!gameExists) {
                     setState(S2States.NEW_UPDATE);
-                } else if (installedVersion && latestVersion && installedVersion !== latestVersion) {
+                } else if (installedVersion && latestVersion && (installedVersion !== latestVersion || snapshotUpdate)) {
                     setState(S2States.UPDATE_AVAILABLE);
                 } else {
                     setState(S2States.AVAILABLE);

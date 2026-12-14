@@ -123,6 +123,7 @@ fn run_elevated_and_wait(exe_path: &str, args: &str) -> Result<(), String> {
 }
 
 pub struct S2AppProfile {
+    pub beta: bool,
     pub root_folder: PathBuf,
     pub temp_folder: PathBuf,
 }
@@ -196,6 +197,10 @@ impl S2AppProfile {
                     return parent.to_path_buf();
                 }
             }
+        }
+        if self.beta && !beta::managed_install(&self.root_folder) {
+            let nested = self.root_folder.join("Savage 2 - A Tortured Soul");
+            if beta::managed_install(&nested) { return nested; }
         }
         self.get_folder()
     }
@@ -562,7 +567,7 @@ impl S2AppProfile {
     // ── Patch-update helpers ──────────────────────────────────────────
 
     /// Compute the SHA-256 hash of a single file and return it as a lowercase hex string.
-    fn sha256_file(path: &Path) -> Result<String, String> {
+    pub(super) fn sha256_file(path: &Path) -> Result<String, String> {
         let mut file = File::open(path)
             .map_err(|e| format!("Failed to open `{}` for hashing.\n{:?}", path.display(), e))?;
         let mut hasher = Sha256::new();
@@ -574,6 +579,19 @@ impl S2AppProfile {
             hasher.update(&buf[..n]);
         }
         Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    async fn verify_installer(path: &Path, expected: Option<&str>, cancel: &CancelToken) -> Result<(), String> {
+        if let Some(expected) = expected {
+            let path = path.to_owned();
+            let actual = tauri::async_runtime::spawn_blocking(move || Self::sha256_file(&path))
+                .await.map_err(|e| e.to_string())??;
+            if actual != expected {
+                return Err("Beta installer failed SHA-256 verification.".into());
+            }
+            if cancel.is_cancelled() { return Err("CANCELLED".into()); }
+        }
+        Ok(())
     }
 
     /// Download a single file via streaming with cumulative progress reporting.
@@ -664,7 +682,7 @@ impl S2AppProfile {
             let name = path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if name == "savage2" || name == "savage2.x86_64"
+            if name == "savage2" || name == "savage2.x86_64" || name == "s2-update"
                 || name.ends_with(".sh")
                 || name.ends_with(".so")
             {
@@ -719,12 +737,15 @@ impl AppProfile for S2AppProfile {
     ) -> Result<(), String> {
         let zip_url = zip_urls.first().ok_or("Did not get any download URLs.")?;
         let sig_url = sig_urls.first();
+        let installer_hash = if self.beta {
+            Some(beta::installer_hash(zip_url, cancel_token).await?)
+        } else { None };
 
         // Clean up old game files while preserving user mods.
         // Try to use a local manifest to only remove tracked files.
         // Falls back to remove_dir_all only if no manifest is available.
         let game_folder = self.get_folder();
-        if game_folder.exists() {
+        if !self.beta && game_folder.exists() {
             let local_manifest_path = game_folder.join("manifest.json");
             if local_manifest_path.exists() {
                 if let Ok(text) = std::fs::read_to_string(&local_manifest_path) {
@@ -777,6 +798,7 @@ impl AppProfile for S2AppProfile {
                 .unwrap_or("installer.exe");
             let installer_path = &self.temp_folder.join(installer_filename);
             download(Some(app), &zip_url, &installer_path, Some(cancel_token)).await?;
+            Self::verify_installer(installer_path, installer_hash.as_deref(), cancel_token).await?;
 
             // Verify the installer file actually exists after download
             // (Windows Defender can quarantine .exe files immediately)
@@ -852,6 +874,7 @@ impl AppProfile for S2AppProfile {
             let archive_name = format!("update.{}", archive_ext);
             let zip_path = &self.temp_folder.join(archive_name);
             download(Some(app), &zip_url, &zip_path, Some(cancel_token)).await?;
+            Self::verify_installer(zip_path, installer_hash.as_deref(), cancel_token).await?;
 
             // Verify (if signature is provided and a public key is configured)
             if let Some(sig_url) = sig_url {
@@ -919,6 +942,13 @@ impl AppProfile for S2AppProfile {
             return Err("Game is not installed. Use a full install instead.".into());
         }
 
+        if self.beta {
+            beta::snapshot(&manifest_url)?;
+            if beta::managed_install(&game_folder) && beta::executable(&game_folder).is_file() {
+                return beta::run(game_folder, &manifest_url, app, cancel_token, None).await;
+            }
+        }
+
         // --- 1. Fetch the remote manifest ---
         let _ = app.emit_all("progress_info", ProgressPayload {
             state: "checking".to_string(),
@@ -926,7 +956,7 @@ impl AppProfile for S2AppProfile {
             total: 0,
         });
 
-        let client = reqwest::Client::new();
+        let client = if self.beta { beta::client()? } else { reqwest::Client::new() };
         let resp = client.get(&manifest_url)
             .send()
             .await
@@ -947,6 +977,16 @@ impl AppProfile for S2AppProfile {
 
         if cancel_token.is_cancelled() {
             return Err("CANCELLED".into());
+        }
+
+        if self.beta {
+            if let Some(entry) = manifest.files.get(beta::HELPER) {
+                let bootstrap = beta::bootstrap(&game_folder, &manifest_url, entry, &client, cancel_token).await?;
+                return beta::run(game_folder, &manifest_url, app, cancel_token, bootstrap).await;
+            }
+            if beta::managed_install(&game_folder) || beta::executable(&game_folder).exists() {
+                return Err("Signed beta updater missing from release.".into());
+            }
         }
 
         // A sealed publication promises that every manifest entry is available.
@@ -1131,6 +1171,10 @@ impl AppProfile for S2AppProfile {
         let game_folder = self.find_game_folder();
         if !game_folder.exists() {
             return Err("Game is not installed.".into());
+        }
+
+        if self.beta && (beta::executable(&game_folder).is_file() || beta::managed_install(&game_folder)) {
+            return Ok(beta::needs_repair(&game_folder, beta::snapshot(manifest_url)?));
         }
 
         // Emit a checking state so the UI can show a spinner
@@ -1406,6 +1450,9 @@ impl AppProfile for S2AppProfile {
             return Err("Game is not installed.".into());
         }
 
+        if self.beta && game_folder.join(".s2-update/pending.json").exists() {
+            return Err("Recover the interrupted beta update before uninstalling.".into());
+        }
         // Try to get the manifest: remote first, then local fallback.
         // If neither is available, fall back to removing the entire game folder.
         let manifest = Self::fetch_or_load_manifest(manifest_url, &game_folder).await;
@@ -1437,11 +1484,17 @@ impl AppProfile for S2AppProfile {
                     }
                 }
 
+                if self.beta {
+                    let _ = std::fs::remove_file(game_folder.join(".s2-update/installed.json"));
+                }
                 // Clean up empty directories left behind
                 Self::remove_empty_dirs(&game_folder);
 
                 // Remove the game folder itself if it's now empty
                 let _ = std::fs::remove_dir(&game_folder);
+            }
+            None if self.beta => {
+                return Err("No beta file inventory is available. Repair before uninstalling to preserve mods.".into());
             }
             None => {
                 // No manifest available — remove the entire game folder as a last resort
@@ -1466,25 +1519,36 @@ impl AppProfile for S2AppProfile {
                 return true;
             }
         }
-        self.find_game_folder().join("manifest.json").exists()
+        let root = self.find_game_folder();
+        root.join("manifest.json").exists() || (self.beta && beta::managed_install(&root))
     }
 
     fn launch(&self, profile: String, on_exit: Box<dyn FnOnce() + Send>, options: crate::app_profile::LaunchOptions) -> Result<(), String> {
         let game_path = self.get_exec()?;
         let game_folder = self.find_game_folder();
 
-        // Disable the game's built-in updater since the launcher manages updates.
-        //
-        // The engine load order is: command-line args → startup.cfg → autoexec.cfg
-        // Since startup.cfg can override command-line args, we write the cvar to
-        // autoexec.cfg in the game/game/ subfolder so it takes effect last.
+        if self.beta && game_folder.join(".s2-update/pending.json").exists() {
+            return Err("Interrupted beta update. Verify the installation before playing.".into());
+        }
+        // Legacy clients must never ask the stable patcher for beta content.
+        let shared = self.beta && beta::executable(&game_folder).is_file()
+            && beta::receipt(&game_folder).is_some();
+        if self.beta && !shared && game_folder.join(".s2-update/installed.json").exists() {
+            return Err("Beta update data is missing or invalid. Verify the installation before playing.".into());
+        }
         let autoexec_dir = game_folder.join("game");
         std::fs::create_dir_all(&autoexec_dir)
             .map_err(|e| format!("Failed to create game/ directory: {}", e))?;
         let autoexec_path = autoexec_dir.join("autoexec.cfg");
 
-        // Build autoexec contents: always disable built-in updater, optionally
-        // authenticate with the master server and connect to a game server.
+        let baseline = if self.beta {
+            match std::fs::read_to_string(&autoexec_path) {
+                Ok(text) => beta::baseline(&text, LAUNCHER_AUTOEXEC),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(format!("Cannot preserve autoexec.cfg: {error}")),
+            }
+        } else { LAUNCHER_AUTOEXEC.to_owned() };
+        // Keep replay and connection commands transient on beta installs.
         //
         // net_cookie and net_accountid are CVAR_READONLY in the engine, so they
         // cannot be set from console commands.  Instead we use the game's own
@@ -1497,7 +1561,13 @@ impl AppProfile for S2AppProfile {
         // Because Login is async, we use the engine's Sleep command (works in
         // script context) to delay the Connect until the auth response has been
         // processed.
-        let mut autoexec = String::from(LAUNCHER_AUTOEXEC);
+        let mut autoexec = baseline.clone();
+        if self.beta && (!shared || options.replay_path.is_some() || options.connect_address.is_some()
+            || (options.ms_username.is_some() && options.ms_password.is_some())) {
+            if !autoexec.is_empty() && !autoexec.ends_with('\n') { autoexec.push('\n'); }
+            autoexec.push_str(beta::TRANSIENT);
+            if !shared { autoexec.push_str(LAUNCHER_AUTOEXEC); }
+        }
         if let Some(replay_path) = &options.replay_path {
             autoexec.push_str("Sleep 500\n");
             autoexec.push_str(&format!("StartReplay \"{}\"\n", replay_path.replace('"', "\\\"")));
@@ -1524,7 +1594,7 @@ impl AppProfile for S2AppProfile {
         // If autoexec.cfg contains credentials, schedule cleanup after the game
         // has read the file (during engine init).  We overwrite it with the
         // safe baseline so the plaintext password doesn't linger on disk.
-        let has_credentials = options.ms_username.is_some() && options.ms_password.is_some();
+        let has_credentials = (self.beta && autoexec != baseline) || (options.ms_username.is_some() && options.ms_password.is_some());
         let cleanup_path = autoexec_path.clone();
 
         self.log_message(&format!("Launching game from: {}", game_path.display()));
@@ -1550,7 +1620,9 @@ impl AppProfile for S2AppProfile {
                     // had time to read it during engine init (~5 seconds).
                     if has_credentials {
                         std::thread::sleep(std::time::Duration::from_secs(5));
-                        let _ = std::fs::write(&cleanup_path, LAUNCHER_AUTOEXEC);
+                        if std::fs::read_to_string(&cleanup_path).ok().as_ref() == Some(&autoexec) {
+                            let _ = std::fs::write(&cleanup_path, &baseline);
+                        }
                     }
                     let _ = child.wait();
                     on_exit();
@@ -1624,6 +1696,7 @@ impl AppProfile for S2AppProfile {
 
                     if ShellExecuteExW(&mut sei) == 0 {
                         let err = GetLastError();
+                        if has_credentials { let _ = std::fs::write(&cleanup_path, &baseline); }
                         return Err(format!(
                             "Failed to launch the game with elevation (Windows error {}).",
                             err
@@ -1640,7 +1713,9 @@ impl AppProfile for S2AppProfile {
                     std::thread::spawn(move || {
                         if has_credentials {
                             std::thread::sleep(std::time::Duration::from_secs(5));
-                            let _ = std::fs::write(&cleanup_path, LAUNCHER_AUTOEXEC);
+                            if std::fs::read_to_string(&cleanup_path).ok().as_ref() == Some(&autoexec) {
+                                let _ = std::fs::write(&cleanup_path, &baseline);
+                            }
                         }
                         WaitForSingleObject(h_process, INFINITE);
                         CloseHandle(h_process);
@@ -1650,7 +1725,10 @@ impl AppProfile for S2AppProfile {
 
                 Ok(())
             }
-            Err(e) => Err(format!("Failed to launch game: {}", e)),
+            Err(e) => {
+                if has_credentials { let _ = std::fs::write(&cleanup_path, &baseline); }
+                Err(format!("Failed to launch game: {}", e))
+            },
         }
     }
 
@@ -1721,5 +1799,24 @@ impl AppProfile for S2AppProfile {
 
         self.log_message("Could not detect installed version by any method.");
         Ok(None)
+    }
+}
+#[cfg(test)]
+mod beta_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_nested_install_routes_to_repair_even_without_game_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Savage 2 - A Tortured Soul");
+        fs::create_dir_all(game.join(".s2-update")).unwrap();
+        fs::write(game.join(".s2-update/pending.json"), "[]").unwrap();
+        let mut profile = S2AppProfile {
+            beta: true, root_folder: dir.path().to_owned(), temp_folder: dir.path().join("temp"),
+        };
+        assert!(profile.exists());
+        assert_eq!(profile.find_game_folder(), game);
+        profile.beta = false;
+        assert!(!profile.exists());
     }
 }

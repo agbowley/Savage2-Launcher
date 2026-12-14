@@ -6,6 +6,7 @@ use crate::utils::CancelToken;
 // pub mod yarg;
 // pub mod official_setlist;
 pub mod s2;
+pub mod beta;
 
 /// Optional parameters for launching with a server connection.
 #[derive(Default, Clone, Debug, serde::Deserialize)]
