@@ -60,56 +60,57 @@ jobs:
       # Mask the JWT so it never appears in logs
       - name: Mask sensitive inputs
         if: inputs.api_token != ''
-        run: echo "::add-mask::${{ inputs.api_token }}"
+        env:
+          API_TOKEN: ${{ inputs.api_token }}
+        run: echo "::add-mask::$API_TOKEN"
+
+      - name: Validate version format
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a release tag such as v1.2.4"
+            exit 1
+          fi
+          echo "Publishing $VERSION"
 
       - name: Authenticate with savage2.net API
         id: auth
         if: inputs.api_token == ''
         shell: bash
+        env:
+          S2_API_EMAIL: ${{ secrets.S2_API_EMAIL }}
+          S2_API_PASSWORD: ${{ secrets.S2_API_PASSWORD }}
         run: |
           set -euo pipefail
-
-          LOGIN_RESP=$(curl -s -o /tmp/login_resp.json -w '%{http_code}' \
-            -X POST "https://savage2.net/api/authentication/login" \
-            -H "Content-Type: application/json" \
-            -d "$(jq -n \
-              --arg email    "${{ secrets.S2_API_EMAIL }}" \
-              --arg password "${{ secrets.S2_API_PASSWORD }}" \
-              '{email: $email, password: $password, rememberMe: false}')")
-
+          RESPONSE=$(mktemp)
+          trap 'rm -f "$RESPONSE"' EXIT
+          LOGIN_RESP=$(jq -n '{email: env.S2_API_EMAIL, password: env.S2_API_PASSWORD, rememberMe: false}' |
+            curl -sS -o "$RESPONSE" -w '%{http_code}' \
+              -X POST "https://savage2.net/api/authentication/login" \
+              -H "Content-Type: application/json" --data-binary @-)
           if [ "$LOGIN_RESP" -lt 200 ] || [ "$LOGIN_RESP" -ge 300 ]; then
-            echo "::error::Login failed (HTTP ${LOGIN_RESP})"
-            cat /tmp/login_resp.json 2>/dev/null
+            echo "::error::Login failed (HTTP $LOGIN_RESP)"
             exit 1
           fi
 
-          AUTH_TOKEN=$(jq -r '.authToken' /tmp/login_resp.json)
-          if [ -z "$AUTH_TOKEN" ] || [ "$AUTH_TOKEN" = "null" ]; then
-            echo "::error::Login succeeded but no authToken in response"
+          # S2Api returns token. Older servers used authToken.
+          AUTH_TOKEN=$(jq -r '.token // .authToken // empty' "$RESPONSE")
+          if [[ ! "$AUTH_TOKEN" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::Login response did not contain an access JWT"
             exit 1
           fi
-
-          echo "::add-mask::${AUTH_TOKEN}"
-          echo "token=${AUTH_TOKEN}" >> "$GITHUB_OUTPUT"
-          echo "✔  Authenticated as $(jq -r '.user.username' /tmp/login_resp.json)"
-          rm -f /tmp/login_resp.json
-
-      - name: Validate version format
-        run: |
-          VERSION="${{ inputs.version }}"
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            echo "❌ Version must start with 'v' followed by semver (e.g. v1.0.3)"
-            exit 1
-          fi
-          echo "Publishing ${VERSION}"
+          echo "::add-mask::$AUTH_TOKEN"
+          echo "token=$AUTH_TOKEN" >> "$GITHUB_OUTPUT"
 
       - name: Download signatures from GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
         run: |
           mkdir -p sigs
-          gh release download "${{ inputs.version }}" --pattern "*.sig" --dir sigs/
+          gh release download "$VERSION" --pattern "*.sig" --dir sigs/
           echo "::group::Downloaded signatures"
           ls -la sigs/
           echo "::endgroup::"
