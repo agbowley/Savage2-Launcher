@@ -1,4 +1,6 @@
 {
+    "setup_percent": "Téléchargement du programme {{percent}}%",
+    "continue_setup": "Continuer dans l’installation",
     "play": "Jouer",
     "queued": "En file d'attente",
     "install_play": "Installer {{playName}}",

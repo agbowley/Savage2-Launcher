@@ -5,10 +5,11 @@ import { listen } from "@tauri-apps/api/event";
 import { throttle } from "lodash";
 import { useStore } from "zustand";
 
-export type TaskState = "downloading" | "installing" | "verifying" | "checking" | "waiting" | "pending";
+export type TaskState = "setup" | "downloading" | "installing" | "verifying" | "checking" | "waiting" | "pending";
 
 export interface TaskPayload {
     state: TaskState;
+    setupDownload?: boolean;
     current: number;
     total: number;
     /** Bytes per second (smoothed). Only meaningful when state === "downloading". */
@@ -103,8 +104,10 @@ const throttleTime = 25;
 
 listen("progress_info",
     throttle(
-        ({ payload }: { payload: TaskPayload }) => {
-            updatePayload(payload);
+        ({ payload }: { payload: TaskPayload | (Omit<TaskPayload, "state"> & { state: "downloading_setup" }) }) => {
+            updatePayload(payload.state === "downloading_setup"
+                ? { ...payload, state: "downloading", setupDownload: true }
+                : payload);
         }, throttleTime
     )
 );

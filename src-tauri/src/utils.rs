@@ -79,6 +79,11 @@ pub async fn download(
     output_path: &Path,
     cancel_token: Option<&CancelToken>,
 ) -> Result<(), String> {
+    let phase = if output_path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Savage2CEInstall.exe")) {
+        "downloading_setup"
+    } else {
+        "downloading"
+    };
     // Create the downloading client
     let client = reqwest::Client::new();
 
@@ -137,7 +142,7 @@ pub async fn download(
             let _ = app.emit_all(
                 "progress_info",
                 ProgressPayload {
-                    state: "downloading".to_string(),
+                    state: phase.to_string(),
                     current: current_downloaded,
                     total: total_size,
                 },

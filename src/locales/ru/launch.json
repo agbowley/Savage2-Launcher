@@ -1,4 +1,6 @@
 {
+    "setup_percent": "Загрузка установщика {{percent}}%",
+    "continue_setup": "Перейдите в установщик",
     "play": "Играть",
     "queued": "В очереди",
     "install_play": "Установить {{playName}}",

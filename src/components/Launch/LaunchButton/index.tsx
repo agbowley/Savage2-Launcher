@@ -103,6 +103,12 @@ export function LaunchButton(props: LaunchButtonProps) {
         </DropdownButton>;
     }
 
+    if (version.payload?.state === "setup" && version.task) {
+        return <Button style={props.style} color={ButtonColor.YELLOW} onClick={() => navigate("/queue")}>
+            <PayloadProgress payload={version.payload} />
+        </Button>;
+    }
+
     if (version.state === S2States.DOWNLOADING) {
         const buttonChildren = <>
             <Spinner size={16} />

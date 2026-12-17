@@ -14,15 +14,10 @@ use super::*;
 /// Used to compare on uninstall so we only delete the file if unmodified.
 const LAUNCHER_AUTOEXEC: &str = "set upd_checkForUpdates false\n";
 
-/// Run an executable with UAC elevation on a hidden desktop.
-///
-/// Instead of launching the target exe directly (which would let its child processes
-/// show windows on the user's visible desktop), this re-launches the launcher itself
-/// elevated with `--hidden-install`, which creates a hidden Windows desktop and runs
-/// the target exe on it.  All child windows — VC Redist, DirectX, NSIS progress bars —
-/// are invisible to the user.
+/// Beta setup owns the interactive download, retry and cancellation controls.
+/// Keep the hidden desktop for unattended legacy prerequisites only.
 #[cfg(target_os = "windows")]
-fn run_elevated_and_wait(exe_path: &str, args: &str) -> Result<(), String> {
+fn run_elevated_and_wait(exe_path: &str, args: &str, interactive: bool) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::mem;
@@ -69,16 +64,14 @@ fn run_elevated_and_wait(exe_path: &str, args: &str) -> Result<(), String> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    // Re-launch ourselves elevated with --hidden-install so the target exe
-    // (and all its children) run on an invisible desktop.
-    let self_exe = std::env::current_exe()
-        .map_err(|e| format!("Failed to get current exe path: {}", e))?;
-    let self_exe_str = self_exe.to_str()
-        .ok_or("Failed to convert current exe path to string")?;
-
     let verb = to_wide("runas");
-    let file = to_wide(self_exe_str);
-    let params = to_wide(&format!("--hidden-install \"{}\" \"{}\"", exe_path, args));
+    let (file, params) = if interactive {
+        (to_wide(exe_path), to_wide(args))
+    } else {
+        let launcher = std::env::current_exe().map_err(|e| e.to_string())?;
+        let path = launcher.to_str().ok_or("Invalid launcher path")?;
+        (to_wide(path), to_wide(&format!("--hidden-install \"{}\" \"{}\"", exe_path, args)))
+    };
 
     unsafe {
         let mut sei: SHELLEXECUTEINFOW = mem::zeroed();
@@ -87,7 +80,8 @@ fn run_elevated_and_wait(exe_path: &str, args: &str) -> Result<(), String> {
         sei.lpVerb = verb.as_ptr();
         sei.lpFile = file.as_ptr();
         sei.lpParameters = params.as_ptr();
-        sei.nShow = SW_HIDE;
+        const SW_SHOWNORMAL: i32 = 1;
+        sei.nShow = if interactive { SW_SHOWNORMAL } else { SW_HIDE };
 
         if ShellExecuteExW(&mut sei) == 0 {
             let err = GetLastError();
@@ -103,13 +97,20 @@ fn run_elevated_and_wait(exe_path: &str, args: &str) -> Result<(), String> {
             ));
         }
 
-        if sei.hProcess != 0 {
-            WaitForSingleObject(sei.hProcess, INFINITE);
-
+        if sei.hProcess == 0 {
+            return Err("Unable to monitor setup. Check the setup window before retrying.".into());
+        }
+        {
             let mut exit_code: u32 = 0;
-            GetExitCodeProcess(sei.hProcess, &mut exit_code);
+            let completed = WaitForSingleObject(sei.hProcess, INFINITE) == 0
+                && GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0;
             CloseHandle(sei.hProcess);
-
+            if !completed {
+                return Err("Lost contact with setup. Check the setup window before retrying.".into());
+            }
+            if interactive && exit_code != 0 {
+                return Err(format!("Beta setup did not finish (code {exit_code}). Retry in the same folder to reuse verified files."));
+            }
             if exit_code != 0 {
                 return Err(format!(
                     "Installer exited with error code {}.\nPath: {}\nArgs: {}",
@@ -385,7 +386,7 @@ impl S2AppProfile {
         Self::parse_version_from_console_log(&content)
     }
 
-    /// Run an NSIS installer silently with /S flag and install to the game folder.
+    /// Show beta setup so its download progress and recovery controls stay accessible.
     /// Uses the Windows ShellExecuteEx API directly for UAC elevation.
     async fn run_nsis_installer(&self, app: &tauri::AppHandle, installer_path: &Path) -> Result<(), String> {
         #[cfg(not(target_os = "windows"))]
@@ -400,10 +401,11 @@ impl S2AppProfile {
             let installer_str = installer_path.to_str().ok_or("Invalid installer path")?;
             let install_dir_str = install_dir.to_str().ok_or("Invalid install directory path")?;
 
+            let interactive = self.beta;
             let _ = app.emit_all(
                 "progress_info",
                 ProgressPayload {
-                    state: "installing".to_string(),
+                    state: (if interactive { "setup" } else { "installing" }).to_string(),
                     current: 0,
                     total: 0,
                 },
@@ -411,15 +413,20 @@ impl S2AppProfile {
 
             // NSIS silent install: /S for silent, /D= to set install directory
             // /D= must be the last parameter and must NOT be wrapped in quotes
-            let args = format!("/S /D={}", install_dir_str);
+            let mode = if interactive { "/S2Launcher" } else { "/S" };
+            let args = format!("{mode} /D={install_dir_str}");
 
             // Offload the blocking WaitForSingleObject to a dedicated thread
             // so we don't starve the async executor during long installs.
             let owned_exe = installer_str.to_string();
             tauri::async_runtime::spawn_blocking(move || {
-                run_elevated_and_wait(&owned_exe, &args)
+                run_elevated_and_wait(&owned_exe, &args, interactive)
             }).await.map_err(|e| format!("Task join error: {:?}", e))??;
 
+            if interactive && (beta::receipt(&install_dir).is_none()
+                || !install_dir.join(Self::exec_name()?).is_file()) {
+                return Err("Beta setup did not complete in the selected folder. Retry using the same install location.".into());
+            }
             Ok(())
         }
     }
@@ -545,7 +552,7 @@ impl S2AppProfile {
             // Offload the blocking WaitForSingleObject to a dedicated thread
             // so we don't starve the async executor during long installs.
             tauri::async_runtime::spawn_blocking(move || {
-                run_elevated_and_wait(&owned_exe, &owned_args)
+                run_elevated_and_wait(&owned_exe, &owned_args, false)
             }).await.map_err(|e| format!("Task join error: {:?}", e))??;
         }
 
@@ -846,7 +853,7 @@ impl AppProfile for S2AppProfile {
                 #[cfg(not(target_os = "windows"))]
                 return Err("EXE installers are only supported on Windows.".into());
             } else {
-                // CE (NSIS) installer — silent install on a hidden desktop.
+                // CE (NSIS) installer.
                 let install_dir = self.get_folder();
                 std::fs::create_dir_all(&install_dir)
                     .map_err(|e| format!("Failed to create install directory.\n{:?}", e))?;

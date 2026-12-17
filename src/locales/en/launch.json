@@ -1,4 +1,6 @@
 {
+    "setup_percent": "Downloading setup {{percent}}%",
+    "continue_setup": "Continue in Setup",
     "play": "Play",
     "queued": "Queued",
     "install_play": "Install {{playName}}",

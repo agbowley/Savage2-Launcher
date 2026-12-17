@@ -83,13 +83,13 @@ function Queue() {
                     >
                         {currentTask?.getQueueEntry(true)}
                     </div>
-                    <button
+                    {payload?.state !== "setup" && <button
                         className={styles.cancel_button}
                         onClick={() => cancelTask(currentTask)}
                         title={t("cancel_download", { ns: "mods" })}
                     >
                         {t("cancel")}
-                    </button>
+                    </button>}
                 </div>
                 <div className={styles.progress_container}>
                     <div className={styles.progress_info}>

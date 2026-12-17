@@ -1,4 +1,6 @@
 {
+    "setup_percent": "Baixando instalador {{percent}}%",
+    "continue_setup": "Continuar no instalador",
     "play": "Jogar",
     "queued": "Na fila",
     "install_play": "Instalar {{playName}}",

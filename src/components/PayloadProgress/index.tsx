@@ -39,6 +39,8 @@ const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode }: Pr
             return <ProgressPending />;
         case "checking":
             return <ProgressChecking />;
+        case "setup":
+            return <span>{t("continue_setup")}</span>;
         case "installing":
             return <ProgressInstalling />;
         case "verifying":
@@ -71,14 +73,14 @@ const ProgressDownloading: React.FC<ProgressDownloadingProps> = ({ payload, full
 
     if (!fullMode) {
         return <span className={styles.download_compact}>
-            {percent}% ({formatSpeed(payload.speed)})
+            {payload.setupDownload ? t("setup_percent", { percent }) : <>{percent}% ({formatSpeed(payload.speed)})</>}
         </span>;
     }
 
     return <div className={styles.download_info}>
         <span className={styles.download_left}>
             <Spinner size={12} color={"#2ED9FF"} className={styles.spinner} />
-            {t("downloading_percent", { percent })}
+            {t(payload.setupDownload ? "setup_percent" : "downloading_percent", { percent })}
         </span>
         <span className={styles.download_right}>
             <span className={styles.download_size}>
