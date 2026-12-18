@@ -103,14 +103,16 @@ fn descriptor_hash(bytes: &[u8], id: &str) -> Result<String, String> {
 }
 
 // Discovery is shared, but the Linux archive and Windows installer have distinct hashes.
+pub fn installer_snapshot(url: &str) -> Result<String, String> {
+    let base = url.strip_suffix(INSTALLER).ok_or("Unexpected beta installer.")?;
+    snapshot(&format!("{base}manifest.json")).map(str::to_owned)
+}
+
 pub async fn installer_hash(url: &str, cancel: &CancelToken) -> Result<String, String> {
-    let base = url
-        .strip_suffix(INSTALLER)
-        .ok_or("Unexpected beta installer.")?;
-    let manifest = format!("{base}manifest.json");
-    let id = snapshot(&manifest)?;
+    let id = installer_snapshot(url)?;
+    let base = url.strip_suffix(INSTALLER).ok_or("Unexpected beta installer.")?;
     let bytes = get(&client()?, &format!("{base}release.json"), 4096, cancel, |_| {}).await?;
-    descriptor_hash(&bytes, id)
+    descriptor_hash(&bytes, &id)
 }
 
 pub fn snapshot(url: &str) -> Result<&str, String> {

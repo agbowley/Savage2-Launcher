@@ -105,6 +105,7 @@ export function LaunchButton(props: LaunchButtonProps) {
 
     if (version.payload?.state === "setup" && version.task) {
         return <Button style={props.style} color={ButtonColor.YELLOW} onClick={() => navigate("/queue")}>
+            <Spinner size={16} />
             <PayloadProgress payload={version.payload} />
         </Button>;
     }

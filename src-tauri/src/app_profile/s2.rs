@@ -14,10 +14,13 @@ use super::*;
 /// Used to compare on uninstall so we only delete the file if unmodified.
 const LAUNCHER_AUTOEXEC: &str = "set upd_checkForUpdates false\n";
 
-/// Beta setup owns the interactive download, retry and cancellation controls.
-/// Keep the hidden desktop for unattended legacy prerequisites only.
+/// Run Beta NSIS silently and monitor its actual exit. The mapping only
+/// drives the launcher UI. Other prereqs preserve their existing hidden desktop.
 #[cfg(target_os = "windows")]
-fn run_elevated_and_wait(exe_path: &str, args: &str, interactive: bool) -> Result<(), String> {
+fn run_elevated_and_wait(
+    exe_path: &str, args: &str,
+    beta_progress: Option<(&tauri::AppHandle, Option<&silent_setup::Mapping>)>,
+) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::mem;
@@ -65,7 +68,7 @@ fn run_elevated_and_wait(exe_path: &str, args: &str, interactive: bool) -> Resul
     }
 
     let verb = to_wide("runas");
-    let (file, params) = if interactive {
+    let (file, params) = if beta_progress.is_some() {
         (to_wide(exe_path), to_wide(args))
     } else {
         let launcher = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -80,8 +83,7 @@ fn run_elevated_and_wait(exe_path: &str, args: &str, interactive: bool) -> Resul
         sei.lpVerb = verb.as_ptr();
         sei.lpFile = file.as_ptr();
         sei.lpParameters = params.as_ptr();
-        const SW_SHOWNORMAL: i32 = 1;
-        sei.nShow = if interactive { SW_SHOWNORMAL } else { SW_HIDE };
+        sei.nShow = SW_HIDE;
 
         if ShellExecuteExW(&mut sei) == 0 {
             let err = GetLastError();
@@ -92,23 +94,46 @@ fn run_elevated_and_wait(exe_path: &str, args: &str, interactive: bool) -> Resul
                 );
             }
             return Err(format!(
-                "Failed to launch with elevation (Windows error {}).\nPath: {}\nArgs: {}",
-                err, exe_path, args
+                "Failed to start setup (Windows error {}).", err
             ));
         }
 
         if sei.hProcess == 0 {
-            return Err("Unable to monitor setup. Check the setup window before retrying.".into());
+            return Err("Unable to monitor setup. Close any running setup before retrying.".into());
         }
         {
             let mut exit_code: u32 = 0;
-            let completed = WaitForSingleObject(sei.hProcess, INFINITE) == 0
-                && GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0;
+            let mut previous = None;
+            let mut local = false;
+            let wait = if beta_progress.is_some() { 125 } else { INFINITE };
+            let completed = loop {
+                match WaitForSingleObject(sei.hProcess, wait) {
+                    0 => break GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0,
+                    258 => {
+                        if let Some((app, Some(mapping))) = beta_progress {
+                            if let Some(update) = mapping.read() {
+                                if previous.as_ref() == Some(&update) { continue; }
+                                if local && matches!(update.state, "downloading" | "pending") { continue; }
+                                local |= update.state == "installing";
+                                let _ = app.emit_all("progress_info", serde_json::json!({
+                                    "state": update.state, "current": update.current, "total": update.total,
+                                    "canCancel": false, "setupStep": update.step,
+                                }));
+                                previous = Some(update);
+                            }
+                        }
+                    }
+                    _ => break false,
+                }
+            };
             CloseHandle(sei.hProcess);
             if !completed {
-                return Err("Lost contact with setup. Check the setup window before retrying.".into());
+                return Err("Lost contact with setup. Close any running setup before retrying.".into());
             }
-            if interactive && exit_code != 0 {
+            if beta_progress.is_some() && exit_code == 3010 {
+                return Err("Setup requests a Windows restart. Restart, then reopen the launcher to verify the installation.".into());
+            }
+            if beta_progress.is_some() && exit_code != 0 {
                 return Err(format!("Beta setup did not finish (code {exit_code}). Retry in the same folder to reuse verified files."));
             }
             if exit_code != 0 {
@@ -386,48 +411,51 @@ impl S2AppProfile {
         Self::parse_version_from_console_log(&content)
     }
 
-    /// Show beta setup so its download progress and recovery controls stay accessible.
-    /// Uses the Windows ShellExecuteEx API directly for UAC elevation.
-    async fn run_nsis_installer(&self, app: &tauri::AppHandle, installer_path: &Path) -> Result<(), String> {
+    /// The pinned, verified NSIS executable
+    /// runs silently. It may report status but does not decide update success.
+    async fn run_nsis_installer(
+        &self, app: &tauri::AppHandle, installer_path: &Path,
+        installer_url: &str, cancel: &CancelToken,
+    ) -> Result<(), String> {
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (app, installer_path);
-            return Err("NSIS installers are only supported on Windows.".into());
+            let _ = (app, installer_path, installer_url, cancel);
+            Err("NSIS installers are only supported on Windows.".into())
         }
 
         #[cfg(target_os = "windows")]
         {
             let install_dir = self.get_folder();
-            let installer_str = installer_path.to_str().ok_or("Invalid installer path")?;
-            let install_dir_str = install_dir.to_str().ok_or("Invalid install directory path")?;
-
-            let interactive = self.beta;
-            let _ = app.emit_all(
-                "progress_info",
-                ProgressPayload {
-                    state: (if interactive { "setup" } else { "installing" }).to_string(),
-                    current: 0,
-                    total: 0,
-                },
-            );
-
-            // NSIS silent install: /S for silent, /D= to set install directory
-            // /D= must be the last parameter and must NOT be wrapped in quotes
-            let mode = if interactive { "/S2Launcher" } else { "/S" };
-            let args = format!("{mode} /D={install_dir_str}");
-
-            // Offload the blocking WaitForSingleObject to a dedicated thread
-            // so we don't starve the async executor during long installs.
-            let owned_exe = installer_str.to_string();
+            let installer = installer_path.to_str().ok_or("Invalid installer path")?.to_owned();
+            let expected = if self.beta { Some(beta::installer_snapshot(installer_url)?) } else { None };
+            let app = app.clone();
+            let cancel = cancel.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                run_elevated_and_wait(&owned_exe, &args, interactive)
-            }).await.map_err(|e| format!("Task join error: {:?}", e))??;
+                let install_destination = install_dir.to_str().ok_or("Invalid install directory path")?;
+                // IPC failure must not turn a successful install into a failure.
+                let mapping = if expected.is_some() { silent_setup::Mapping::create().ok() } else { None };
+                let args = silent_setup::arguments(install_destination, mapping.as_ref());
+                if cancel.is_cancelled() { return Err("CANCELLED".into()); }
+                let _ = app.emit_all("progress_info", serde_json::json!({
+                    "state": if expected.is_some() { "setup" } else { "installing" },
+                    "current": 0, "total": 0, "canCancel": false,
+                }));
+                if cancel.is_cancelled() { return Err("CANCELLED".into()); }
+                let progress = expected.as_ref().map(|_| (&app, mapping.as_ref()));
+                run_elevated_and_wait(&installer, &args, progress)?;
 
-            if interactive && (beta::receipt(&install_dir).is_none()
-                || !install_dir.join(Self::exec_name()?).is_file()) {
-                return Err("Beta setup did not complete in the selected folder. Retry using the same install location.".into());
-            }
-            Ok(())
+                if let Some(expected) = expected {
+                    let _ = app.emit_all("progress_info", serde_json::json!({
+                        "state": "installing", "current": 0, "total": 0,
+                        "canCancel": false, "setupStep": "finishing",
+                    }));
+                    if beta::needs_repair(&install_dir, &expected)
+                        || !install_dir.join(Self::exec_name()?).is_file() {
+                        return Err("Beta setup did not verify the selected build in this folder. Retry in the same folder.".into());
+                    }
+                }
+                Ok(())
+            }).await.map_err(|e| format!("Task join error: {e}"))?
         }
     }
 
@@ -552,7 +580,7 @@ impl S2AppProfile {
             // Offload the blocking WaitForSingleObject to a dedicated thread
             // so we don't starve the async executor during long installs.
             tauri::async_runtime::spawn_blocking(move || {
-                run_elevated_and_wait(&owned_exe, &owned_args, false)
+                run_elevated_and_wait(&owned_exe, &owned_args, None)
             }).await.map_err(|e| format!("Task join error: {:?}", e))??;
         }
 
@@ -875,7 +903,7 @@ impl AppProfile for S2AppProfile {
                 std::fs::create_dir_all(&install_dir)
                     .map_err(|e| format!("Failed to create install directory.\n{:?}", e))?;
 
-                self.run_nsis_installer(app, installer_path).await?;
+                self.run_nsis_installer(app, installer_path, &zip_url, cancel_token).await?;
             }
 
             // Clean up installer

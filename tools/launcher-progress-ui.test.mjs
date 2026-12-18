@@ -147,11 +147,20 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
         await update.click();
         await page.waitForFunction(() => !!window.fixture.finishGame);
         await page.locator('a[href="/queue"]').first().press("Enter");
+        // Legacy silent setup may not publish any event after the waiting state.
+        await game("setup",0,0,false);
+        await wait("Waiting for setup progress");
+        assert.equal(await page.getByText("Installing",{exact:true}).count(),0);
+        assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
+        await wait("Still waiting for setup to report progress…",8000);
+        // A bridge-aware setup turns Downloading into Installing only on a real phase.
         await game("downloading",3072,4096,false);
         await wait("3 KB / 4 KB");
         assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
         await game("installing");
         await wait("Installing");
+        await emit("progress_info",{state:"installing",current:0,total:0,canCancel:false,setupStep:"windows"});
+        await wait("Finishing Windows setup");
         assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
         await page.evaluate(() => window.fixture.finishGame(true));
         await page.getByRole("heading",{name:"Downloads"}).first().waitFor();

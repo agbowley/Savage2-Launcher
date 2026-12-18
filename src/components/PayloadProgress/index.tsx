@@ -71,11 +71,29 @@ const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode }: Pr
         </span>;
     }
 
+    if (payload.state === "setup") {
+        const key = payload.setupStep === "final_status" ? "setup_finishing_error"
+            : quiet ? "setup_waiting_long" : "setup_waiting";
+        return <span aria-live="polite">{t(key)}</span>;
+    }
+    if (payload.state === "installing" && payload.setupStep && payload.setupStep !== "files") {
+        const installed = {
+            runtime: "installing_runtime",
+            directx: "installing_directx",
+            shortcuts: "installing_shortcuts",
+            windows: "installing_windows_setup",
+            finishing: "installing_finishing",
+            final_status: "installing",
+        } as const;
+        return <span aria-live="polite">
+            {t(installed[payload.setupStep])}{quiet ? "…" : ""}
+        </span>;
+    }
+
     const phases = {
         waiting: ["queued_status", "queued_status"],
         pending: ["preparing_progress", "preparing_waiting"],
         checking: ["checking_files", "checking_waiting"],
-        setup: ["continue_setup", "setup_waiting"],
         verifying: ["verifying", "verifying_waiting"],
         installing: ["installing", "installing_waiting"],
         restarting: ["restarting", "restarting"],

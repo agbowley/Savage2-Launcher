@@ -10,6 +10,7 @@ export interface TaskPayload {
     state: TaskState;
     setupDownload?: boolean;
     canCancel?: boolean;
+    setupStep?: "files" | "runtime" | "directx" | "shortcuts" | "windows" | "finishing" | "final_status";
     /** Clock time of the last real change. Repeated native heartbeats do not reset it. */
     activityAt?: number;
     current: number;
@@ -125,7 +126,7 @@ const updatePayload = (payload: TaskPayload) => {
 
     const changed = previous.state !== payload.state || previous.current !== payload.current ||
         previous.total !== payload.total || previous.setupDownload !== payload.setupDownload ||
-        previous.canCancel !== payload.canCancel;
+        previous.canCancel !== payload.canCancel || previous.setupStep !== payload.setupStep;
     if (!changed) return;
     const speed = payload.state === "downloading"
         ? computeSpeed(current.taskUUID, payload.current)

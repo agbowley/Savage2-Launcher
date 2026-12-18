@@ -7,6 +7,8 @@ use crate::utils::CancelToken;
 // pub mod official_setlist;
 pub mod s2;
 pub mod beta;
+#[cfg(target_os = "windows")]
+mod silent_setup;
 
 /// Optional parameters for launching with a server connection.
 #[derive(Default, Clone, Debug, serde::Deserialize)]
