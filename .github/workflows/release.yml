@@ -35,7 +35,8 @@ jobs:
   #  Lint
   # -----------------------------------------------------------
   lint:
-    runs-on: ubuntu-latest
+    # Playwright 1.56.1 has an Ubuntu 22.04 browser/dependency target.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
