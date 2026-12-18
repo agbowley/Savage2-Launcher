@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::{Mutex, RwLock, atomic::{AtomicBool, Ordering}};
 
 static NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
-static UPDATING_LAUNCHER: AtomicBool = AtomicBool::new(false);
 
 /// Handle to a running game process so we can kill it from the frontend.
 /// Normal spawns store a PID; elevated (ShellExecuteExW) launches store a raw
@@ -1025,12 +1024,28 @@ fn set_tray_notifications_label(app: AppHandle, enabled: bool) {
     let _ = app.tray_handle().set_menu(build_tray_menu());
 }
 
-/// Signal that a launcher self-update is about to install.
-/// This allows the window to actually close (instead of hiding to tray)
-/// so the MSI installer can replace the binary via the Restart Manager.
+// Use Tauri's signed updater directly. The JavaScript check protocol arms a
+// once_global installer callback for each successful poll, so a failed
+// install consumes it and multiple polls can accumulate native installers.
+static LAUNCHER_INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tauri::command]
-fn set_updating_launcher() {
-    UPDATING_LAUNCHER.store(true, Ordering::SeqCst);
+async fn check_launcher_update(app: AppHandle) -> Result<Option<String>, String> {
+    match app.updater().skip_events().check().await {
+        Ok(update) if update.is_update_available() => Ok(Some(update.latest_version().into())),
+        Ok(_) | Err(tauri::updater::Error::UpToDate) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+async fn install_launcher_update(app: AppHandle) -> Result<(), String> {
+    let _guard = LAUNCHER_INSTALL.try_lock().map_err(|_| "Launcher update already running.")?;
+    let update = app.updater().skip_events().check().await.map_err(|e| e.to_string())?;
+    if !update.is_update_available() {
+        return Err("Launcher is already up to date.".into());
+    }
+    update.download_and_install().await.map_err(|e| e.to_string())
 }
 
 /// Enable or disable a tray "Play" submenu item for a given profile.
@@ -1457,12 +1472,8 @@ fn main() {
         })
         .on_window_event(|event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event.event() {
-                // Allow close when the launcher is updating itself so the
-                // MSI installer can replace files via the Restart Manager.
-                if UPDATING_LAUNCHER.load(Ordering::SeqCst) {
-                    return;
-                }
-                // Otherwise hide to tray instead of closing
+                // Hide to tray. On Windows, Tauri's updater exits the process
+                // itself after handing off to the MSI.
                 let _ = event.window().hide();
                 api.prevent_close();
             }
@@ -1499,9 +1510,10 @@ fn main() {
             cancel_task,
             set_tray_notifications_label,
             set_tray_play_enabled,
-            set_updating_launcher,
             show_notification,
             set_locale,
+            check_launcher_update,
+            install_launcher_update,
             webview_healthy,
 
             // Mod management

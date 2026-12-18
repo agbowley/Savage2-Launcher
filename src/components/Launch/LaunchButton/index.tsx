@@ -1,7 +1,7 @@
 import { S2States, S2Version } from "@app/hooks/useS2Version";
 import { ButtonColor } from "../../Button";
 import { ErrorIcon, PlayIcon, TimeIcon, UpdateIcon, UpgradeIcon, WarningIcon } from "@app/assets/Icons";
-import { calculatePayloadPercentage } from "@app/tasks/payload";
+import { calculatePayloadPercentage, canCancelPayload } from "@app/tasks/payload";
 import PayloadProgress from "../../PayloadProgress";
 import Button from "@app/components/Button";
 import { DropdownButton, DropdownItem } from "@app/components/DropdownButton";
@@ -115,11 +115,11 @@ export function LaunchButton(props: LaunchButtonProps) {
             <PayloadProgress payload={version.payload} />
         </>;
 
-        const dropdownChildren = <>
+        const dropdownChildren = version.task && canCancelPayload(version.payload) ? <>
             <DropdownItem onClick={() => version.cancel()}>
                 {t("cancel", { ns: "common" })}
             </DropdownItem>
-        </>;
+        </> : undefined;
 
         return <DropdownButton
             style={props.style}
@@ -138,11 +138,11 @@ export function LaunchButton(props: LaunchButtonProps) {
             <PayloadProgress payload={version.payload} defaultText={t("updating")} />
         </>;
 
-        const dropdownChildren = <>
+        const dropdownChildren = version.task && canCancelPayload(version.payload) ? <>
             <DropdownItem onClick={() => version.cancel()}>
                 {t("cancel", { ns: "common" })}
             </DropdownItem>
-        </>;
+        </> : undefined;
 
         return <DropdownButton
             style={props.style}
@@ -161,11 +161,11 @@ export function LaunchButton(props: LaunchButtonProps) {
             <PayloadProgress payload={version.payload} defaultText={t("repairing")} />
         </>;
 
-        const dropdownChildren = <>
+        const dropdownChildren = version.task && canCancelPayload(version.payload) ? <>
             <DropdownItem onClick={() => version.cancel()}>
                 {t("cancel", { ns: "common" })}
             </DropdownItem>
-        </>;
+        </> : undefined;
 
         return <DropdownButton
             style={props.style}
@@ -184,11 +184,11 @@ export function LaunchButton(props: LaunchButtonProps) {
             <PayloadProgress payload={version.payload} defaultText={t("uninstalling")} />
         </>;
 
-        const dropdownChildren = <>
+        const dropdownChildren = version.task && canCancelPayload(version.payload) ? <>
             <DropdownItem onClick={() => version.cancel()}>
                 {t("cancel", { ns: "common" })}
             </DropdownItem>
-        </>;
+        </> : undefined;
 
         return <DropdownButton
             style={props.style}
@@ -256,7 +256,7 @@ export function LaunchButton(props: LaunchButtonProps) {
     if (version.state === S2States.LOADING) {
         const buttonChildren = <>
             <Spinner size={16} />
-            {t("verifying")}
+            <PayloadProgress payload={version.payload} defaultText={t("verifying")} />
         </>;
 
         return <Button

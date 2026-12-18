@@ -21,14 +21,14 @@ const DropdownButton: React.FC<DropdownProps> = (props: DropdownProps) => {
             <Button {...buttonProps as ButtonProps} className={styles.button}>
                 {children}
             </Button>
-            <DropdownMenu.Trigger asChild>
+            {dropdownChildren && <DropdownMenu.Trigger asChild>
                 <button className={styles.dropdown_button}>
                     <DropdownIcon width={12} height={12} />
                 </button>
-            </DropdownMenu.Trigger>
+            </DropdownMenu.Trigger>}
         </div>
 
-        <DropdownMenu.Portal>
+        {dropdownChildren && <DropdownMenu.Portal>
             <DropdownMenu.Content
                 className={styles.dropdown_content}
                 sideOffset={5}
@@ -37,7 +37,7 @@ const DropdownButton: React.FC<DropdownProps> = (props: DropdownProps) => {
                 {dropdownChildren}
                 <DropdownMenu.Arrow className={styles.dropdown_arrow} />
             </DropdownMenu.Content>
-        </DropdownMenu.Portal>
+        </DropdownMenu.Portal>}
 
     </DropdownMenu.Root>;
 };

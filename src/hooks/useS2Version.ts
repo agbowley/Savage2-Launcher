@@ -125,8 +125,10 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     const profile = releaseData.tag_name;
     const [state, publishState] = useState(S2States.CHECKING);
     const generation = useRef(0);
+    const phaseStartedAt = useRef(Date.now());
     const phase = useRef(state);
     const transition = (value: S2States) => {
+        if (phase.current !== value) phaseStartedAt.current = Date.now();
         phase.current = value;
         publishState(value);
     };
@@ -136,7 +138,12 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         transition(value);
     };
     const task = useTask("Savage 2", profile);
-    const payload = usePayload(task?.taskUUID);
+    const taskPayload = usePayload(task?.taskUUID);
+    const preparing = state === S2States.DOWNLOADING || state === S2States.UPDATING || state === S2States.REPAIRING;
+    const payload: TaskPayload | undefined = taskPayload ?? (preparing || state === S2States.LOADING
+        ? { state: preparing ? "pending" : "verifying", current: 0, total: 0,
+            speed: 0, activityAt: phaseStartedAt.current }
+        : undefined);
     const [installedVersion, setInstalledVersion] = useState<string | null>(null);
     const [latestVersion, setLatestVersion] = useState<string | null>(null);
     const [installPath, setInstallPath] = useState<string | null>(null);
@@ -412,9 +419,17 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     };
 
     const download = async () => {
-        if (!releaseData || state === S2States.DOWNLOADING || state === S2States.UPDATING || state === S2States.REPAIRING) return;
-
-        if (!await showInstallFolderDialog()) {
+        if (!isIdleState(phase.current) || phase.current === S2States.CHECKING) return;
+        const priorState = phase.current;
+        setState(S2States.DOWNLOADING);
+        try {
+            if (!await showInstallFolderDialog()) {
+                setState(priorState);
+                return;
+            }
+        } catch (e) {
+            setState(priorState);
+            showErrorDialog(e);
             return;
         }
 
@@ -437,8 +452,6 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         } catch {
             // Continue anyway
         }
-
-        setState(S2States.DOWNLOADING);
 
         try {
             const platformType = await type();

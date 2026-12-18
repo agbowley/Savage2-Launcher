@@ -1,10 +1,10 @@
 //! Adapter for the signed beta updater shipped by the game.
-use super::{Manifest, ManifestFile, PatchResult, ProgressPayload};
+use super::{Manifest, ManifestFile, PatchResult};
 use crate::utils::CancelToken;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use tauri::Manager;
 
 pub const TRANSIENT: &str = "// Savage 2 Launcher transient commands\n";
@@ -64,13 +64,16 @@ async fn get(
     url: &str,
     limit: u64,
     cancel: &CancelToken,
+    mut progress: impl FnMut(u64),
 ) -> Result<Vec<u8>, String> {
-    let mut response = client.get(url).send().await.map_err(|e| e.to_string())?;
+    progress(0);
+    let mut response = crate::utils::download_read(Some(cancel), client.get(url).send()).await?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!("Beta download failed: {}", response.status()));
     }
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+    let mut last = std::time::Instant::now();
+    while let Some(chunk) = crate::utils::download_read(Some(cancel), response.chunk()).await? {
         if cancel.is_cancelled() {
             return Err("CANCELLED".into());
         }
@@ -78,7 +81,12 @@ async fn get(
             return Err("Oversized beta download.".into());
         }
         data.extend_from_slice(&chunk);
+        if last.elapsed() >= std::time::Duration::from_millis(200) {
+            progress(data.len() as u64);
+            last = std::time::Instant::now();
+        }
     }
+    progress(data.len() as u64);
     Ok(data)
 }
 
@@ -101,7 +109,7 @@ pub async fn installer_hash(url: &str, cancel: &CancelToken) -> Result<String, S
         .ok_or("Unexpected beta installer.")?;
     let manifest = format!("{base}manifest.json");
     let id = snapshot(&manifest)?;
-    let bytes = get(&client()?, &format!("{base}release.json"), 4096, cancel).await?;
+    let bytes = get(&client()?, &format!("{base}release.json"), 4096, cancel, |_| {}).await?;
     descriptor_hash(&bytes, id)
 }
 
@@ -240,6 +248,7 @@ fn seed_helper(
 }
 
 pub async fn bootstrap(
+    app: &tauri::AppHandle,
     root: &Path,
     manifest: &str,
     entry: &ManifestFile,
@@ -259,7 +268,9 @@ pub async fn bootstrap(
         return Ok(None);
     }
     let base = manifest.strip_suffix("manifest.json").unwrap();
-    let bytes = get(client, &format!("{base}files/{HELPER}"), entry.size, cancel).await?;
+    let bytes = get(client, &format!("{base}files/{HELPER}"), entry.size, cancel,
+        |current| emit(app, "downloading", current, entry.size, true)).await?;
+    emit(app, "verifying", 0, 0, true);
     seed_helper(root, &bytes, entry)
 }
 
@@ -297,48 +308,26 @@ fn update(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
+    // The update subcommand has no cooperative cancel channel yet. Do not
+    // kill the subprocess based on the stdout phase: lines may be buffered
+    // while the helper has already started replacing the live files.
+    emit(&app, "pending", 0, 0, false);
+    command
         .args(["update", &id])
         .current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Cannot start beta updater: {e}"))?;
+        .stderr(Stdio::piped());
+    let mut child = start_helper(&mut command, &cancel)?;
     let mut result = PatchResult::default();
-    let mut committing = false;
+    let mut reporter = HelperProgress::default();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let Ok(line) = line else { break };
-        if line == "committing" || line == "done" {
-            committing = true;
-        }
-        if !committing && cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("CANCELLED".into());
-        }
         if let Some(name) = line.strip_prefix("file ") {
             result.repaired.push(name.into());
         }
-        let mut items = line.split_whitespace();
-        if let (Some(phase @ ("checking" | "staging")), Some(n), Some(total)) =
-            (items.next(), items.next(), items.next())
-        {
-            if let (Ok(current), Ok(total)) = (n.parse(), total.parse()) {
-                let _ = app.emit_all(
-                    "progress_info",
-                    ProgressPayload {
-                        state: if phase == "checking" {
-                            "checking"
-                        } else {
-                            "verifying"
-                        }
-                        .into(),
-                        current,
-                        total,
-                    },
-                );
-            }
+        if let Some((state, current, total)) = reporter.parse(&line) {
+            emit(&app, state, current, total, false);
         }
     }
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -351,9 +340,75 @@ fn update(
     Ok(result)
 }
 
+fn start_helper(command: &mut Command, cancel: &CancelToken) -> Result<Child, String> {
+    if cancel.is_cancelled() {
+        return Err("CANCELLED".into());
+    }
+    command.spawn().map_err(|e| format!("Cannot start beta updater: {e}"))
+}
+
+fn emit(app: &tauri::AppHandle, state: &str, current: u64, total: u64, can_cancel: bool) {
+    let _ = app.emit_all("progress_info", serde_json::json!({
+        "state": state, "current": current, "total": total, "canCancel": can_cancel,
+    }));
+}
+
+#[derive(Default)]
+struct HelperProgress {
+    committed: bool,
+}
+
+impl HelperProgress {
+    fn parse(&mut self, line: &str) -> Option<(&'static str, u64, u64)> {
+        if self.committed { return None; }
+        if line == "committing" || line == "done" {
+            self.committed = true;
+            return Some(("installing", 0, 0));
+        }
+        if line == "preparing" { return Some(("pending", 0, 0)); }
+        let mut p = line.split_whitespace();
+        let (phase, current, total) = (p.next()?, p.next()?.parse::<u64>().ok()?,
+            p.next()?.parse::<u64>().ok()?);
+        if p.next().is_some() || (total > 0 && current > total) { return None; }
+        match phase {
+            "downloading" => Some(("downloading", current, total)),
+            "checking" => Some(("checking", current, total)),
+            // Older helpers only identify stage preparation, not whether bytes
+            // came from the network, local cache or an already staged file.
+            "staging" => Some(("pending", current, total)),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_is_authoritative_at_helper_spawn_boundary() {
+        let missing = tempfile::tempdir().unwrap().path().join("spawning-must-not-be-attempted");
+        let mut command = Command::new(missing);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(start_helper(&mut command, &cancel).unwrap_err(), "CANCELLED");
+        cancel.reset();
+        assert!(start_helper(&mut command, &cancel).unwrap_err().starts_with("Cannot start beta updater:"));
+    }
+
+    #[test]
+    fn helper_progress_distinguishes_bytes_and_local_commit() {
+        let mut p = HelperProgress::default();
+        assert_eq!(p.parse("checking 2 60"), Some(("checking", 2, 60)));
+        assert_eq!(p.parse("staging 0 2"), Some(("pending", 0, 2)));
+        assert_eq!(p.parse("downloading 175 0"), Some(("downloading", 175, 0)));
+        assert_eq!(p.parse("downloading 177 173"), None);
+        assert_eq!(p.parse("preparing"), Some(("pending", 0, 0)));
+        assert_eq!(p.parse("committing"), Some(("installing", 0, 0)));
+        assert_eq!(p.parse("downloading 0 8"), None);
+        assert_eq!(p.parse("done"), None);
+    }
+
     #[test]
     fn first_upgrade_checks_bytes_and_never_clobbers_existing_files() {
         let dir = tempfile::tempdir().unwrap();

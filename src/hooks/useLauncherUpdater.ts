@@ -1,41 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { checkUpdate, installUpdate } from "@tauri-apps/api/updater";
+import { listen, TauriEvent } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/api/process";
+import { type as osType } from "@tauri-apps/api/os";
 import { invoke } from "@tauri-apps/api/tauri";
+import type { TaskPayload } from "@app/tasks/payload";
 
-/** How often to poll for launcher updates (ms). */
-const CHECK_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const CHECK_INTERVAL_MS = 15 * 60 * 1000;
 
-export interface LauncherUpdateState {
-    /** The version string of the available update, or null if up-to-date. */
-    updateVersion: string | null;
-    /** Whether an update is currently being downloaded / installed. */
-    isUpdating: boolean;
-    /** Kick off the update install + relaunch.  Pass `true` to simulate
-     *  the install (dev mock mode) — waits 2 s then relaunches. */
-    startUpdate: (mock?: boolean) => Promise<void>;
-}
+type NativeUpdaterStatus = { status: string };
 
-/**
- * Programmatically checks for launcher self-updates on startup and
- * periodically.  Instead of showing a dialog, it exposes the update
- * state so the UI can render an unobtrusive indicator.
- */
-export function useLauncherUpdater(): LauncherUpdateState {
+type UpdateChunk = { chunkLength: number; contentLength?: number | null };
+
+export function useLauncherUpdater() {
     const [updateVersion, setUpdateVersion] = useState<string | null>(null);
-    const [isUpdating, setIsUpdating] = useState(false);
+    const [progress, setProgress] = useState<TaskPayload>();
+    const [error, setError] = useState<string | null>(null);
     const checking = useRef(false);
+    const updating = useRef(false);
 
     useEffect(() => {
         const check = async () => {
-            if (checking.current) return;
+            if (checking.current || updating.current) return;
             checking.current = true;
-
             try {
-                const { shouldUpdate, manifest } = await checkUpdate();
-                if (shouldUpdate && manifest) {
-                    setUpdateVersion(manifest.version);
-                }
+                setUpdateVersion(await invoke<string | null>("check_launcher_update"));
             } catch (e) {
                 console.warn("Launcher update check failed:", e);
             } finally {
@@ -43,33 +31,75 @@ export function useLauncherUpdater(): LauncherUpdateState {
             }
         };
 
-        // Check immediately on mount
-        check();
-
-        // Then poll on an interval
+        void check();
         const interval = setInterval(check, CHECK_INTERVAL_MS);
         return () => clearInterval(interval);
     }, []);
 
     const startUpdate = useCallback(async (mock = false) => {
-        if (isUpdating) return;
-        setIsUpdating(true);
+        if (updating.current || checking.current) return;
+        updating.current = true;
+        setError(null);
+        const stage = (state: TaskPayload["state"]) =>
+            setProgress({ state, current: 0, total: 0, speed: 0, activityAt: Date.now() });
+        stage("checking");
+
+        let stopProgress: (() => void) | undefined;
+        let stopStatus: (() => void) | undefined;
         try {
             if (mock) {
-                // Simulate download + install delay, then restart
-                await new Promise(r => setTimeout(r, 2000));
-            } else {
-                // Tell the backend to allow the window to close so the
-                // MSI installer's Restart Manager can replace the binary.
-                await invoke("set_updating_launcher");
-                await installUpdate();
+                stage("downloading");
+                await new Promise(resolve => setTimeout(resolve, 2000));
+                stage("verifying");
+                await new Promise(resolve => setTimeout(resolve, 1500));
+                return;
             }
-            await relaunch();
+
+            const platform = await osType();
+            let downloadEnded = false;
+            let received = 0;
+            let total = 0;
+            const started = performance.now();
+            stopProgress = await listen<UpdateChunk>(TauriEvent.DOWNLOAD_PROGRESS, ({ payload }) => {
+                if (downloadEnded || !Number.isFinite(payload?.chunkLength) || payload.chunkLength <= 0) return;
+                received += payload.chunkLength;
+                if (payload.contentLength && Number.isFinite(payload.contentLength) && payload.contentLength > 0) {
+                    total = payload.contentLength;
+                }
+                // Don't pretend that a % is known if the server's length is missing or inconsistent.
+                if (received > total) total = 0;
+                setProgress({ state: "downloading", current: received, total, activityAt: Date.now(),
+                    speed: received * 1000 / Math.max(1, performance.now() - started) });
+            });
+            stopStatus = await listen<NativeUpdaterStatus>(TauriEvent.STATUS_UPDATE, ({ payload: { status } }) => {
+                if (status === "PENDING") stage("downloading");
+                if (status === "DOWNLOADED") {
+                    downloadEnded = true;
+                    // Tauri emits this after EOF, *before* checking the archive signature.
+                    stage("verifying");
+                }
+            });
+            // The Rust command checks the configured feed afresh, then invokes
+            // Tauri's signed installer. It doesn't arm any one-shot JS callback.
+            await invoke("install_launcher_update");
+
+            // Windows exits here in Tauri's Rust code and hands off to the native
+            // passive MSI, which owns the local installation progress. Don't race
+            // it or claim DONE proves the new MSI was installed.
+            if (platform !== "Windows_NT") {
+                stage("restarting");
+                await relaunch();
+            }
         } catch (e) {
             console.warn("Launcher update failed:", e);
-            setIsUpdating(false);
+            setError(String(e));
+        } finally {
+            stopStatus?.();
+            stopProgress?.();
+            updating.current = false;
+            setProgress(undefined);
         }
-    }, [isUpdating]);
+    }, []);
 
-    return { updateVersion, isUpdating, startUpdate };
+    return { updateVersion, progress, error, isUpdating: !!progress, startUpdate };
 }

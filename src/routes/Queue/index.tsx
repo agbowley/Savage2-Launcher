@@ -5,7 +5,7 @@ import HistoryEntryComponent from "@app/components/Queue/HistoryEntry";
 import * as Progress from "@radix-ui/react-progress";
 import { QueueIcon, QueueListIcon, TimeIcon } from "@app/assets/Icons";
 import QueueStore from "@app/tasks/queue";
-import { calculatePayloadPercentage, usePayload } from "@app/tasks/payload";
+import { canCancelPayload, calculatePayloadPercentage, usePayload } from "@app/tasks/payload";
 import { useCurrentTask, cancelTask } from "@app/tasks";
 import { useDownloadHistory } from "@app/stores/DownloadHistoryStore";
 import { intlFormatDistance } from "date-fns";
@@ -83,7 +83,7 @@ function Queue() {
                     >
                         {currentTask?.getQueueEntry(true)}
                     </div>
-                    {payload?.state !== "setup" && <button
+                    {canCancelPayload(payload) && <button
                         className={styles.cancel_button}
                         onClick={() => cancelTask(currentTask)}
                         title={t("cancel_download", { ns: "mods" })}

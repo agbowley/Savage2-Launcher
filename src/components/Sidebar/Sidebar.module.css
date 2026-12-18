@@ -127,3 +127,8 @@
     font-size: 16px;
     font-weight: 600;
 }
+.update_error {
+    color: #ffb8a7;
+    font-size: 0.75rem;
+    margin: 4px 8px;
+}

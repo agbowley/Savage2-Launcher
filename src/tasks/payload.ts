@@ -2,14 +2,16 @@ import { createStore } from "zustand/vanilla";
 import { IBaseTask } from "./Processors/base";
 import QueueStore from "./queue";
 import { listen } from "@tauri-apps/api/event";
-import { throttle } from "lodash";
 import { useStore } from "zustand";
 
-export type TaskState = "setup" | "downloading" | "installing" | "verifying" | "checking" | "waiting" | "pending";
+export type TaskState = "setup" | "downloading" | "installing" | "verifying" | "checking" | "waiting" | "pending" | "restarting";
 
 export interface TaskPayload {
     state: TaskState;
     setupDownload?: boolean;
+    canCancel?: boolean;
+    /** Clock time of the last real change. Repeated native heartbeats do not reset it. */
+    activityAt?: number;
     current: number;
     total: number;
     /** Bytes per second (smoothed). Only meaningful when state === "downloading". */
@@ -62,10 +64,11 @@ function computeSpeed(uuid: string, currentBytes: number): number {
 
 const createPayload = (task: IBaseTask) => {
     const initialPayload: TaskPayload = {
-        state: "waiting",
+        state: "pending",
         current: 0,
         total: 0,
         speed: 0,
+        activityAt: Date.now(),
     };
 
     // Reset speed tracking for this task
@@ -95,30 +98,41 @@ const usePayload = (uuid?: string) => {
 const calculatePayloadPercentage = (payload?: TaskPayload): number | undefined => {
     if (!payload) return undefined;
 
-    return payload.total > 0 ? (payload.current / payload.total) * 100 : undefined;
+    return payload.state === "downloading" && payload.total > 0 && payload.current <= payload.total
+        ? (payload.current / payload.total) * 100 : undefined;
 };
 
 export { store, createPayload, setPayload, updatePayload, removePayload, usePayload, calculatePayloadPercentage };
 
-const throttleTime = 25;
 
 listen("progress_info",
-    throttle(
-        ({ payload }: { payload: TaskPayload | (Omit<TaskPayload, "state"> & { state: "downloading_setup" }) }) => {
-            updatePayload(payload.state === "downloading_setup"
-                ? { ...payload, state: "downloading", setupDownload: true }
-                : payload);
-        }, throttleTime
-    )
+    ({ payload }: { payload: TaskPayload | (Omit<TaskPayload, "state"> & { state: "downloading_setup" }) }) => {
+        updatePayload(payload.state === "downloading_setup"
+            ? { ...payload, state: "downloading", setupDownload: true }
+            : payload);
+    }
 );
 
 const updatePayload = (payload: TaskPayload) => {
     const current = QueueStore.firstTask();
     if(!current) return console.warn("Received a payload but no current task is loaded.");
 
+    const previous = store.getState()[current.taskUUID];
+    if (!previous) return;
+    const sameTransfer = previous.state === "downloading" &&
+        previous.setupDownload === payload.setupDownload && payload.current >= previous.current;
+    if (!sameTransfer) speedState.delete(current.taskUUID);
+
+    const changed = previous.state !== payload.state || previous.current !== payload.current ||
+        previous.total !== payload.total || previous.setupDownload !== payload.setupDownload ||
+        previous.canCancel !== payload.canCancel;
+    if (!changed) return;
     const speed = payload.state === "downloading"
         ? computeSpeed(current.taskUUID, payload.current)
         : 0;
 
-    return setPayload(current, { ...payload, speed });
+    return setPayload(current, { ...payload, speed, activityAt: Date.now() });
 };
+// Download and check can be interrupted, but not a local commit or external installer.
+export const canCancelPayload = (payload?: TaskPayload): boolean =>
+    payload?.canCancel !== false && payload?.state !== "setup" && payload?.state !== "installing";

@@ -10,7 +10,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { useLauncherUpdater } from "@app/hooks/useLauncherUpdater";
 import TooltipWrapper from "@app/components/TooltipWrapper";
 import QueueStore from "@app/tasks/queue";
-import Spinner from "@app/components/Spinner";
+import PayloadProgress from "@app/components/PayloadProgress";
 import { useTranslation } from "react-i18next";
 
 const DEV_CLICK_THRESHOLD = 12;
@@ -19,7 +19,7 @@ const Sidebar: React.FC = () => {
     const { t } = useTranslation("sidebar");
     const [launcherVersion, setLauncherVersion] = useState("");
     const queue = QueueStore.useQueue();
-    const { updateVersion, isUpdating, startUpdate } = useLauncherUpdater();
+    const { updateVersion, progress, error, isUpdating, startUpdate } = useLauncherUpdater();
     const clickCount = useRef(0);
     const clickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [mockUpdateVersion, setMockUpdateVersion] = useState<string | null>(null);
@@ -60,7 +60,7 @@ const Sidebar: React.FC = () => {
             onClick={handleVersionClick}
         >
             {isUpdating
-                ? <><Spinner size={10} /> {t("updating")}</>
+                ? <PayloadProgress payload={progress} />
                 : <>v{launcherVersion}{hasUpdate && <WarningIcon />}</>
             }
         </div>
@@ -86,6 +86,9 @@ const Sidebar: React.FC = () => {
                 <UserProfile />
             )}
 
+            {error && !isUpdating && <p className={styles.update_error} role="alert" title={error}>
+                {t("launcher_update_retry", { ns: "launch" })}
+            </p>}
             <div className={styles.footer}>
                 {hasUpdate ? (
                     <TooltipWrapper text={t("update_available", { version: effectiveUpdateVersion })}>

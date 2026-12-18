@@ -1,6 +1,7 @@
 import { TaskPayload } from "@app/tasks/payload";
 import Spinner from "@app/components/Spinner";
 import styles from "./progress.module.css";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 interface Props {
@@ -26,86 +27,60 @@ function formatSpeed(bytesPerSec: number): string {
     return `${(bytesPerSec / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
 }
 
+const QUIET_THRESHOLD_MS = 6000;
+
 const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode }: Props) => {
     const { t } = useTranslation("launch");
-    if (!payload) {
-        return <span>{defaultText || t("loading", { ns: "common" })}</span>;
-    }
+    const activityAt = payload?.activityAt;
+    const [quiet, setQuiet] = useState(false);
+    useEffect(() => {
+        if (activityAt == null) {
+            setQuiet(false);
+            return;
+        }
+        const remaining = QUIET_THRESHOLD_MS - (Date.now() - activityAt);
+        setQuiet(remaining <= 0);
+        if (remaining > 0) {
+            const timer = setTimeout(() => setQuiet(true), remaining);
+            return () => clearTimeout(timer);
+        }
+    }, [activityAt]);
 
-    switch (payload.state) {
-        case "downloading":
-            return <ProgressDownloading payload={payload} fullMode={fullMode} />;
-        case "pending":
-            return <ProgressPending />;
-        case "checking":
-            return <ProgressChecking />;
-        case "setup":
-            return <span>{t("continue_setup")}</span>;
-        case "installing":
-            return <ProgressInstalling />;
-        case "verifying":
-            return <ProgressVerifying />;
-        default:
-            return <ProgressWaiting />;
-    }
-};
+    if (!payload) return <span>{defaultText || t("loading", { ns: "common" })}</span>;
 
-const ProgressWaiting: React.FC = () => {
-    const { t } = useTranslation("launch");
-    return (<span>{t("queued_status")}</span>);
-};
-
-const ProgressPending: React.FC = () => {
-    const { t } = useTranslation("launch");
-    return (<span>{t("pending_status")}</span>);
-};
-
-interface ProgressDownloadingProps {
-    payload: TaskPayload;
-    fullMode?: boolean;
-}
-
-const ProgressDownloading: React.FC<ProgressDownloadingProps> = ({ payload, fullMode }: ProgressDownloadingProps) => {
-    const { t } = useTranslation("launch");
-    const percent = payload.total > 0
-        ? ((payload.current / payload.total) * 100).toFixed(0)
-        : "0";
-
-    if (!fullMode) {
-        return <span className={styles.download_compact}>
-            {payload.setupDownload ? t("setup_percent", { percent }) : <>{percent}% ({formatSpeed(payload.speed)})</>}
+    if (payload.state === "downloading") {
+        const hasTotal = payload.total > 0 && payload.current <= payload.total;
+        const percent = hasTotal ? Math.floor(payload.current / payload.total * 100) : undefined;
+        const state = quiet
+            ? t("download_waiting_data")
+            : t(payload.setupDownload ? "downloading_setup" : "downloading");
+        const metric = payload.current > 0
+            ? formatBytes(payload.current) + (hasTotal ? " / " + formatBytes(payload.total) : "")
+            : null;
+        return <span className={fullMode ? styles.download_info : styles.download_compact}>
+            <span className={styles.download_left}>
+                {fullMode && <Spinner size={12} color={"#2ED9FF"} className={styles.spinner} />}
+                <span aria-live="polite">{state}</span>
+                {!fullMode && percent != null && <span> {percent}%</span>}
+                {!fullMode && percent == null && metric && <span> · {metric}</span>}
+            </span>
+            {fullMode && <span className={styles.download_right}>
+                {metric && <span className={styles.download_size}>{metric}</span>}
+                {!quiet && payload.speed > 0 && <span className={styles.download_speed}>{formatSpeed(payload.speed)}</span>}
+            </span>}
         </span>;
     }
 
-    return <div className={styles.download_info}>
-        <span className={styles.download_left}>
-            <Spinner size={12} color={"#2ED9FF"} className={styles.spinner} />
-            {t(payload.setupDownload ? "setup_percent" : "downloading_percent", { percent })}
-        </span>
-        <span className={styles.download_right}>
-            <span className={styles.download_size}>
-                {formatBytes(payload.current)} / {formatBytes(payload.total)}
-            </span>
-            <span className={styles.download_speed}>
-                {formatSpeed(payload.speed)}
-            </span>
-        </span>
-    </div>;
-};
-
-const ProgressInstalling: React.FC = () => {
-    const { t } = useTranslation("launch");
-    return (<span>{t("installing")}</span>);
-};
-
-const ProgressChecking: React.FC = () => {
-    const { t } = useTranslation("launch");
-    return (<span>{t("checking_files")}</span>);
-};
-
-const ProgressVerifying: React.FC = () => {
-    const { t } = useTranslation("launch");
-    return (<span>{t("verifying")}</span>);
+    const phases = {
+        waiting: ["queued_status", "queued_status"],
+        pending: ["preparing_progress", "preparing_waiting"],
+        checking: ["checking_files", "checking_waiting"],
+        setup: ["continue_setup", "setup_waiting"],
+        verifying: ["verifying", "verifying_waiting"],
+        installing: ["installing", "installing_waiting"],
+        restarting: ["restarting", "restarting"],
+    } as const;
+    return <span aria-live="polite">{t(phases[payload.state][quiet ? 1 : 0])}</span>;
 };
 
 export default PayloadProgress;

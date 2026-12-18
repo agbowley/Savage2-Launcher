@@ -613,8 +613,10 @@ impl S2AppProfile {
     ) -> Result<(), String> {
         use futures_util::StreamExt;
 
-        let resp = client.get(url).send().await
-            .map_err(|e| format!("Failed to download `{}`.\n{:?}", url, e))?;
+        let _ = app.emit_all("progress_info", ProgressPayload {
+            state: "downloading".into(), current: already_downloaded, total: total_size,
+        });
+        let resp = crate::utils::download_read(Some(cancel_token), client.get(url).send()).await?;
 
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
@@ -631,31 +633,41 @@ impl S2AppProfile {
         let mut file = File::create(output_path)
             .map_err(|e| format!("Failed to create `{}`.\n{:?}", output_path.display(), e))?;
 
+        let declared_bytes = resp.content_length();
         let mut stream = resp.bytes_stream();
-        let mut file_downloaded: u64 = 0;
-
-        while let Some(chunk) = stream.next().await {
-            if cancel_token.is_cancelled() {
-                drop(file);
-                let _ = std::fs::remove_file(output_path);
-                return Err("CANCELLED".into());
+        let result = async {
+            let mut file_downloaded = 0u64;
+            let mut last = std::time::Instant::now();
+            let report = |bytes| {
+                let current = already_downloaded + bytes;
+                let _ = app.emit_all("progress_info", ProgressPayload {
+                    state: "downloading".into(),
+                    current,
+                    total: if current <= total_size { total_size } else { 0 },
+                });
+            };
+            while let Some(bytes) = crate::utils::download_read(Some(cancel_token), async {
+                stream.next().await.transpose()
+            }).await? {
+                use std::io::Write;
+                file.write_all(&bytes).map_err(|e| format!("Write error. {e}"))?;
+                file_downloaded += bytes.len() as u64;
+                if last.elapsed() >= std::time::Duration::from_millis(150) {
+                    report(file_downloaded);
+                    last = std::time::Instant::now();
+                }
             }
-
-            let bytes = chunk.map_err(|e| format!("Streaming error.\n{:?}", e))?;
-            use std::io::Write;
-            file.write_all(&bytes)
-                .map_err(|e| format!("Write error.\n{:?}", e))?;
-
-            file_downloaded += bytes.len() as u64;
-
-            let _ = app.emit_all("progress_info", ProgressPayload {
-                state: "downloading".to_string(),
-                current: (already_downloaded + file_downloaded).min(total_size),
-                total: total_size,
-            });
+            if declared_bytes.is_some_and(|len| len != file_downloaded) {
+                return Err("The response ended before the file was downloaded.".into());
+            }
+            report(file_downloaded);
+            Ok(())
+        }.await;
+        drop(file);
+        if result.is_err() {
+            let _ = std::fs::remove_file(output_path);
         }
-
-        Ok(())
+        result
     }
 
     /// Remove empty directories recursively (bottom-up).
@@ -805,6 +817,11 @@ impl AppProfile for S2AppProfile {
                 .unwrap_or("installer.exe");
             let installer_path = &self.temp_folder.join(installer_filename);
             download(Some(app), &zip_url, &installer_path, Some(cancel_token)).await?;
+            if installer_hash.is_some() {
+                let _ = app.emit_all("progress_info", ProgressPayload {
+                    state: "verifying".into(), current: 0, total: 0,
+                });
+            }
             Self::verify_installer(installer_path, installer_hash.as_deref(), cancel_token).await?;
 
             // Verify the installer file actually exists after download
@@ -881,6 +898,11 @@ impl AppProfile for S2AppProfile {
             let archive_name = format!("update.{}", archive_ext);
             let zip_path = &self.temp_folder.join(archive_name);
             download(Some(app), &zip_url, &zip_path, Some(cancel_token)).await?;
+            if installer_hash.is_some() {
+                let _ = app.emit_all("progress_info", ProgressPayload {
+                    state: "verifying".into(), current: 0, total: 0,
+                });
+            }
             Self::verify_installer(zip_path, installer_hash.as_deref(), cancel_token).await?;
 
             // Verify (if signature is provided and a public key is configured)
@@ -888,17 +910,11 @@ impl AppProfile for S2AppProfile {
                 if PUB_KEY.is_empty() {
                     eprintln!("[download_and_install] Signature URL provided but PUB_KEY is empty — skipping verification.");
                 } else {
-                    let _ = app.emit_all(
-                        "progress_info",
-                        ProgressPayload {
-                            state: "verifying".to_string(),
-                            current: 0,
-                            total: 0,
-                        },
-                    );
-
                     let sig_path = &self.temp_folder.join("update.sig");
-                    download(None, &sig_url, &sig_path, None).await?;
+                    download(Some(app), &sig_url, &sig_path, Some(cancel_token)).await?;
+                    let _ = app.emit_all("progress_info", ProgressPayload {
+                        state: "verifying".into(), current: 0, total: 0,
+                    });
 
                     let pk_box = PublicKeyBox::from_string(PUB_KEY)
                         .map_err(|e| format!("Invalid public key configuration.\n{:?}", e))?;
@@ -924,7 +940,9 @@ impl AppProfile for S2AppProfile {
                 },
             );
 
-            extract(&zip_path, &folder)?;
+            let archive = zip_path.to_owned();
+            tauri::async_runtime::spawn_blocking(move || extract(&archive, &folder))
+                .await.map_err(|e| e.to_string())??;
 
             let _ = remove_file(&zip_path);
 
@@ -963,11 +981,10 @@ impl AppProfile for S2AppProfile {
             total: 0,
         });
 
-        let client = if self.beta { beta::client()? } else { reqwest::Client::new() };
-        let resp = client.get(&manifest_url)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to fetch manifest from `{}`.\n{:?}", &manifest_url, e))?;
+        let client = if self.beta { beta::client()? } else { reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30)).build().map_err(|e| e.to_string())? };
+        let resp = crate::utils::download_read(Some(cancel_token), client.get(&manifest_url).send()).await?;
 
         if !resp.status().is_success() {
             return Err(format!(
@@ -988,7 +1005,7 @@ impl AppProfile for S2AppProfile {
 
         if self.beta {
             if let Some(entry) = manifest.files.get(beta::HELPER) {
-                let bootstrap = beta::bootstrap(&game_folder, &manifest_url, entry, &client, cancel_token).await?;
+                let bootstrap = beta::bootstrap(app, &game_folder, &manifest_url, entry, &client, cancel_token).await?;
                 return beta::run(game_folder, &manifest_url, app, cancel_token, bootstrap).await;
             }
             if beta::managed_install(&game_folder) || beta::executable(&game_folder).exists() {

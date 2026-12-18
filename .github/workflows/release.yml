@@ -58,7 +58,7 @@ jobs:
         run: |
           npm run front:build
           npx --no-install playwright-core install --with-deps chromium
-          node --test tools/beta-update-ui.test.mjs
+          node --test tools/beta-update-ui.test.mjs tools/launcher-progress-ui.test.mjs
 
   # -----------------------------------------------------------
   #  Build matrix – one job per platform / architecture

@@ -1,0 +1,161 @@
+// Run after npm run front:build and npx playwright-core install chromium.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { chromium } from "playwright-core";
+
+test("Tauri launcher updater and Beta game queue render truthful, responsive progress", async () => {
+    const browser = await chromium.launch();
+    try {
+        const page = await browser.newPage({ locale: "en-GB" });
+        page.setDefaultTimeout(5000);
+        const errors = [];
+        page.on("pageerror", e => errors.push(e.message));
+        await page.route("**/*", async route => {
+            const url = new URL(route.request().url());
+            if (url.origin !== "http://localhost:17863") return route.abort();
+            if (!url.pathname.startsWith("/assets/") && url.pathname.includes(".")) return route.abort();
+            const asset = url.pathname.startsWith("/assets/") ? url.pathname.slice(1) : "index.html";
+            const contentType = { html: "text/html", js: "application/javascript", css: "text/css", png: "image/png", webp: "image/webp" }[asset.split(".").pop()];
+            await route.fulfill({ body: await readFile(new URL("../dist/" + asset, import.meta.url)), contentType });
+        });
+        await page.addInitScript(() => {
+            window.__TAURI_METADATA__ = { __currentWindow: { label:"main" }, __windows: [{ label:"main" }] };
+            const f = window.fixture = { checks: 0, updates: 0, relaunches: 0, cancels: 0, installed: "2.2.6.20" };
+            const periodic = new Set();
+            const set = window.setInterval.bind(window);
+            const clear = window.clearInterval.bind(window);
+            window.setInterval = (callback, duration, ...args) => {
+                if (duration !== 900000) return set(callback,duration,...args);
+                periodic.add(callback);
+                return callback;
+            };
+            window.clearInterval = timer => { if (!periodic.delete(timer)) clear(timer); };
+            f.poll = () => { for (const callback of periodic) callback(); };
+            const events = new Map();
+            const event = f.event = (name, payload) => {
+                for (const [id, e] of events) if (e.event === name) window["_" + e.handler]({ event:name, id, payload });
+            };
+            let id = 0;
+            const ipc = async q => {
+                switch (q.cmd) {
+                    case "check_launcher_update": f.checks++; return "1.2.5";
+                    case "install_launcher_update": {
+                        f.updates++;
+                        // Emit before returning, as the signed native operation does.
+                        event("tauri://update-status", { status: "PENDING" });
+                        event("tauri://update-download-progress", { chunkLength: 1024 });
+                        const ok = await new Promise(resolve => { f.finishLauncher = resolve; });
+                        if (!ok) throw "Invalid signature (fixture)";
+                        return null;
+                    }
+                    case "get_installed_version": return q.profile === "beta" ? f.installed : "1.2.4";
+                    case "get_beta_snapshot": return f.installed === "2.2.6.20" ? "100-1" : "101-1";
+                    case "fetch_remote_version": return "1.2.4";
+                    case "get_install_path": case "get_download_location": case "get_profile_location": return "/fixture";
+                    case "exists": case "is_initialized": return true;
+                    case "cancel_task": {
+                        f.cancels++;
+                        f.finishGame(false);
+                        return null;
+                    }
+                    case "patch_update": {
+                        const ok = await new Promise(resolve => { f.finishGame = resolve; });
+                        if (!ok) throw "CANCELLED";
+                        f.installed = "2.2.6.21";
+                        return { repaired: ["fixture"], skipped: [] };
+                    }
+                    case "tauri": {
+                        const m = q.message;
+                        switch (m.cmd) {
+                            case "osType": return "Windows_NT";
+                            case "getAppVersion": return "1.2.4";
+                            case "relaunch": f.relaunches++; return null;
+                            case "listen": events.set(++id, m); return id;
+                            case "unlisten": events.delete(m.eventId); return null;
+                            case "emit":
+                                if (String(m.event).startsWith("tauri://update")) {
+                                    throw Error("Must not use the one-shot updater event protocol");
+                                }
+                                return null;
+                            case "createClient": return 1;
+                            case "httpRequest": {
+                                const url = m.options.url;
+                                return { url, status:200, headers:{}, rawHeaders:{},
+                                    data:JSON.stringify(url.includes("/beta/release.json")
+                                        ? { version:"2.2.6.21", snapshot:"101-1" } : { items:[], totalCount:0 })
+                                };
+                            }
+                            default: return null;
+                        }
+                    }
+                    default: return null;
+                }
+            };
+            window.__TAURI_IPC__ = q => { ipc(q).then(v => window["_" + q.callback](v), e => window["_" + q.error](String(e))); };
+        });
+        const emit = (name, payload) => page.evaluate(([n,p]) => window.fixture.event(n,p), [name,payload]);
+        const wait = async (text, timeout = 5000) => {
+            try { await page.getByText(text, { exact:true }).first().waitFor({timeout}); }
+            catch (error) { throw new Error(`${page.url()}: ${await page.locator("body").innerText()}`, { cause: error }); }
+        };
+        await page.goto("http://localhost:17863/s2/nightly");
+        await page.locator('div[class*="credits_update"]').waitFor();
+        // Repeated successful checks must not queue any installers.
+        for (let i = 2; i <= 4; i++) {
+            await page.evaluate(() => window.fixture.poll());
+            await page.waitForFunction(count => window.fixture.checks === count, i);
+        }
+        assert.equal(await page.evaluate(() => window.fixture.updates),0);
+        await page.locator('div[class*="credits_update"]').click();
+        await wait("Downloading");
+        await wait("· 1 KB");
+        assert.equal(await page.getByText("0%",{exact:true}).count(),0);
+        const quietSince = Date.now();
+        await wait("Downloading · waiting for data",8000);
+        assert.ok(Date.now() - quietSince < 8000);
+        await emit("tauri://update-download-progress", {chunkLength: 1024, contentLength: 4096});
+        await wait("50%");
+        await emit("tauri://update-status", {status:"DOWNLOADED"});
+        await wait("Verifying");
+        assert.equal(await page.evaluate(() => window.fixture.updates),1);
+        await page.evaluate(() => window.fixture.finishLauncher(false));
+        await wait("Launcher update failed. Select the update to retry.");
+        await page.locator('div[class*="credits_update"]').click();
+        await wait("· 1 KB");
+        assert.equal(await page.evaluate(() => window.fixture.updates),2);
+        await emit("tauri://update-status", {status:"DOWNLOADED"});
+        await wait("Verifying");
+        await page.evaluate(() => window.fixture.finishLauncher(true));
+        await page.locator('div[class*="credits_update"]').waitFor();
+        assert.equal(await page.evaluate(() => window.fixture.relaunches),0);
+
+        const update = page.getByRole("button", {name:/^Update(?:\s+Update)?$/i}).first();
+        await update.click();
+        await page.waitForFunction(() => !!window.fixture.finishGame);
+        await page.locator('a[href="/queue"]').first().press("Enter");
+        await wait("Preparing files");
+        const game = (state,current=0,total=0,canCancel) => emit("progress_info",{state,current,total,canCancel});
+        await game("downloading_setup",0);
+        await wait("Downloading setup");
+        await game("downloading_setup",1024);
+        await wait("1 KB");
+        await page.getByRole("button",{name:/^Cancel$/}).click();
+        await page.waitForFunction(() => window.fixture.cancels === 1);
+        await page.locator('a[href="/S2/nightly"]').first().press("Enter");
+        await page.evaluate(() => { window.fixture.finishGame = null; });
+        await update.click();
+        await page.waitForFunction(() => !!window.fixture.finishGame);
+        await page.locator('a[href="/queue"]').first().press("Enter");
+        await game("downloading",3072,4096,false);
+        await wait("3 KB / 4 KB");
+        assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
+        await game("installing");
+        await wait("Installing");
+        assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
+        await page.evaluate(() => window.fixture.finishGame(true));
+        await page.getByRole("heading",{name:"Downloads"}).first().waitFor();
+        assert.equal(await page.evaluate(() => window.fixture.cancels),1);
+        assert.deepEqual(errors,[]);
+    } finally { await browser.close(); }
+});

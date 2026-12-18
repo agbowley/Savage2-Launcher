@@ -3,7 +3,7 @@ import { IBaseTask, TaskTag } from "./Processors/base";
 import QueueStore from "./queue";
 import { showErrorDialog } from "@app/dialogs/dialogUtil";
 import { invoke } from "@tauri-apps/api/tauri";
-import { createPayload, removePayload } from "./payload";
+import { canCancelPayload, createPayload, removePayload, store as payloads } from "./payload";
 
 const CANCELLED = "CANCELLED";
 
@@ -24,6 +24,7 @@ const cancelTask = async (task: IBaseTask) => {
     const activeTask = QueueStore.firstTask();
 
     if (task === activeTask) {
+        if (!canCancelPayload(payloads.getState()[task.taskUUID])) return;
         // This is the currently running task — signal the backend to cancel
         try {
             await invoke("cancel_task");
@@ -51,9 +52,9 @@ const processNextTask = async () => {
         next.onFinish?.();
     } catch (e) {
         const errorStr = e as string;
+        removePayload(next);
         if (errorStr === CANCELLED) {
             // Clean up and call onCancel instead of showing an error
-            removePayload(next);
             next.onCancel?.();
         } else {
             next.onError?.(errorStr);
