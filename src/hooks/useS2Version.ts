@@ -1,11 +1,10 @@
 import { newerSnapshot } from "../utils/launcherSnapshot";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ExtendedReleaseData, getS2ManifestUrl, resolveS2Release, ReleaseChannels } from "./useS2Release";
 import { invoke } from "@tauri-apps/api/tauri";
 import { type } from "@tauri-apps/api/os";
 import { open } from "@tauri-apps/api/dialog";
 import { listen } from "@tauri-apps/api/event";
-import { useS2State } from "@app/stores/S2StateStore";
 import { S2Download, S2PatchUpdate, S2Uninstall } from "@app/tasks/Processors/S2";
 import { showErrorDialog, showInstallFolderDialog, showOutdatedModsDialog, showUninstallDialog } from "@app/dialogs/dialogUtil";
 import { addTask, cancelTask, useTask } from "@app/tasks";
@@ -43,7 +42,8 @@ export enum S2States {
     "PLAYING",
     "LOADING",
     "NEW_UPDATE",
-    "UPDATE_AVAILABLE"
+    "UPDATE_AVAILABLE",
+    "CHECKING"
 }
 
 export type S2Version = {
@@ -68,16 +68,6 @@ export type S2Version = {
     payload?: TaskPayload,
     task?: IBaseTask
 }
-
-/** Cache fetched version info per profile so values are instant on repeat visits. */
-type VersionCache = {
-    installedVersion: string | null;
-    latestVersion: string | null;
-    installPath: string | null;
-    downloadLocation: string | null;
-    releaseDate: string | null;
-};
-const versionCache = new Map<string, VersionCache>();
 
 const MODS_API_URL = `${repositoryBaseURL}/api/mods`;
 
@@ -127,154 +117,101 @@ async function readReleaseStatus(release: ExtendedReleaseData) {
     return { version, update: null };
 }
 
-export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profileName: ReleaseChannels): S2Version => {
-    const profile = releaseData?.tag_name || profileName;
-    const { state, setState } = useS2State(`${releaseData?.name}-${profileName}`);
+const isIdleState = (value: S2States) => [S2States.CHECKING, S2States.AVAILABLE,
+    S2States.UPDATE_AVAILABLE, S2States.NEW_UPDATE].includes(value);
+
+// Mount exactly once for each channel in S2VersionsProvider. Views share this controller.
+export const useChannelController = (releaseData: ExtendedReleaseData): S2Version => {
+    const profile = releaseData.tag_name;
+    const [state, publishState] = useState(S2States.CHECKING);
+    const generation = useRef(0);
+    const phase = useRef(state);
+    const transition = (value: S2States) => {
+        phase.current = value;
+        publishState(value);
+    };
+    // Invalidate in-flight reads synchronously, before React flushes the task transition.
+    const setState = (value: S2States) => {
+        generation.current++;
+        transition(value);
+    };
     const task = useTask("Savage 2", profile);
     const payload = usePayload(task?.taskUUID);
-
-    const cached = versionCache.get(profile);
-    const [installedVersion, setInstalledVersion] = useState<string | null>(cached?.installedVersion ?? null);
-    const [snapshotUpdate, setSnapshotUpdate] = useState<string | null>(null);
-    const [latestVersion, setLatestVersion] = useState<string | null>(cached?.latestVersion ?? null);
-    const [installPath, setInstallPath] = useState<string | null>(cached?.installPath ?? null);
-    const [downloadLocation, setDownloadLocation] = useState<string | null>(cached?.downloadLocation ?? null);
-    const [releaseDate, setReleaseDate] = useState<string | null>(cached?.releaseDate ?? null);
-    const [verificationWarning, setVerificationWarning] = useState<boolean>(false);
-
+    const [installedVersion, setInstalledVersion] = useState<string | null>(null);
+    const [latestVersion, setLatestVersion] = useState<string | null>(null);
+    const [installPath, setInstallPath] = useState<string | null>(null);
+    const [downloadLocation, setDownloadLocation] = useState<string | null>(null);
+    const [releaseDate, setReleaseDate] = useState<string | null>(null);
+    const [verificationWarning, setVerificationWarning] = useState(false);
     // Track the last version we sent an "Update Available" notification for
     // so we don't spam the user with duplicate notifications.
     const lastNotifiedVersion = useRef<string | null>(null);
 
-    // Fetch installed version, remote version, and install path on mount / after state changes
-    useEffect(() => {
-        let stale = false;
-        (async () => {
-            if (!releaseData) return;
+    const isIdle = isIdleState(state);
 
-            if (state === S2States.DOWNLOADING || state === S2States.UPDATING ||
-                state === S2States.REPAIRING || state === S2States.UNINSTALLING) return;
-
-            // Track fetched values locally so we can write them all to cache at the end
-            let fetchedVersion: string | null = cached?.installedVersion ?? null;
-            let fetchedLatest: string | null = cached?.latestVersion ?? null;
-            let fetchedPath: string | null = cached?.installPath ?? null;
-            let fetchedLocation: string | null = cached?.downloadLocation ?? null;
-            let fetchedDate: string | null = cached?.releaseDate ?? null;
-
-            try {
-                const version = await invoke("get_installed_version", {
-                    appName: "Savage 2",
-                    profile
-                }) as string | null;
-
-                if (stale) return;
-                fetchedVersion = version;
-                setInstalledVersion(version);
-
-                // Always fetch the install path (shows where the game would be / is)
-                const path = await invoke("get_install_path", {
-                    appName: "Savage 2",
-                    profile
-                }) as string;
-                if (stale) return;
-                fetchedPath = path;
-                setInstallPath(path);
-
-                // Get the profile-specific install location
-                try {
-                    const profileLocation = await invoke("get_profile_location", {
-                        profile
-                    }) as string;
-                    if (stale) return;
-                    fetchedLocation = profileLocation || null;
-                    setDownloadLocation(fetchedLocation);
-                } catch {
-                    // Not yet initialized
-                }
-
-                // Fetch remote latest version
-                try {
-                    const { version: remoteVersion, update } = await readReleaseStatus(releaseData);
-                    if (stale) return;
-                    setSnapshotUpdate(update);
-                    fetchedLatest = remoteVersion;
-                    setLatestVersion(remoteVersion);
-                } catch (e) {
-                    console.error("Failed to fetch remote version:", e);
-                }
-
-                // Fetch release date from the remote file's Last-Modified header
-                try {
-                    const firstAsset = releaseData.assets[0];
-                    if (firstAsset) {
-                        const lastModified = await invoke("fetch_last_modified", {
-                            url: firstAsset.download_url
-                        }) as string | null;
-                        if (stale) return;
-                        if (lastModified) {
-                            fetchedDate = lastModified;
-                            setReleaseDate(lastModified);
-                        }
-                    }
-                } catch (e) {
-                    console.error("Failed to fetch release date:", e);
-                }
-            } catch (e) {
-                console.error("Failed to get installed version info:", e);
+    // Read one coherent status. Only the newest request for this channel may publish;
+    // don't use a displayed Play/Update change as a reason to start another read.
+    const refresh = useCallback(async (manual = false) => {
+        if (!isIdleState(phase.current)) return;
+        const token = ++generation.current;
+        const args = { appName: "Savage 2", profile };
+        let exists: boolean | undefined;
+        let installed: string | null = null;
+        try {
+            exists = await invoke<boolean>("exists", args);
+            installed = exists ? await invoke<string | null>(
+                manual ? "detect_installed_version" : "get_installed_version", args) : null;
+            if (token !== generation.current) return;
+            if (!exists) {
+                setInstalledVersion(null);
+                transition(S2States.NEW_UPDATE);
+                // Show Install immediately, but still retrieve its version for
+                // the details pane, task receipt and history.
             }
-
-            if (stale) return;
-            // Update the cache so next mount is instant
-            versionCache.set(profile, {
-                installedVersion: fetchedVersion,
-                latestVersion: fetchedLatest,
-                installPath: fetchedPath,
-                downloadLocation: fetchedLocation,
-                releaseDate: fetchedDate,
-            });
-        })();
-        return () => { stale = true; };
-    }, [releaseData, state]);
+            const remote = await readReleaseStatus(releaseData);
+            if (token !== generation.current) return;
+            setInstalledVersion(installed);
+            setLatestVersion(remote.version);
+            if (!exists) return;
+            const update = !!installed && (installed !== remote.version || !!remote.update);
+            transition(update ? S2States.UPDATE_AVAILABLE : S2States.AVAILABLE);
+            const id = remote.update ?? remote.version;
+            if (update && lastNotifiedVersion.current !== id) {
+                lastNotifiedVersion.current = id;
+                showToast(i18n.t("update_available_toast"), i18n.t("savage2_update_body", {
+                    name: getTranslatedChannelName(releaseData.channel), version: remote.version,
+                }));
+            }
+        } catch (e) {
+            if (token !== generation.current) return;
+            // A temporary failure must not turn a known Update into Play. On
+            // first load keep offline play available if existence was confirmed.
+            if (phase.current === S2States.CHECKING && exists !== undefined) {
+                setInstalledVersion(installed);
+                transition(exists ? S2States.AVAILABLE : S2States.NEW_UPDATE);
+            }
+            if (manual && token === generation.current) showErrorDialog(String(e));
+        }
+    }, [profile, releaseData]);
 
     useEffect(() => {
+        if (!isIdle) return;
+        void refresh();
+        const timer = setInterval(() => { void refresh(); }, 15 * 60 * 1000);
+        return () => { ++generation.current; clearInterval(timer); };
+    }, [isIdle, refresh]);
+
+    useEffect(() => {
+        if (!isIdle) return;
         let stale = false;
-        (async () => {
-            if (!releaseData) return;
-            if (state === S2States.ERROR) return;
-            // Skip if we're in a transient state (downloading, playing, etc.)
-            if (state === S2States.DOWNLOADING || state === S2States.UPDATING || state === S2States.REPAIRING || state === S2States.UNINSTALLING || state === S2States.PLAYING || state === S2States.LOADING) return;
-
-            try {
-                const exists = await invoke("exists", {
-                    appName: "Savage 2",
-                    profile
-                });
-
-                if (stale) return;
-                if (!exists) {
-                    setState(S2States.NEW_UPDATE);
-                } else if (installedVersion && latestVersion && (installedVersion !== latestVersion || snapshotUpdate)) {
-                    setState(S2States.UPDATE_AVAILABLE);
-                    const notification = snapshotUpdate ?? latestVersion;
-                    if (lastNotifiedVersion.current !== notification) {
-                        lastNotifiedVersion.current = notification;
-                        showToast(
-                            i18n.t("update_available_toast"),
-                            i18n.t("savage2_update_body", { name: getTranslatedChannelName(releaseData.channel), version: latestVersion })
-                        );
-                    }
-                } else {
-                    setState(S2States.AVAILABLE);
-                }
-            } catch (e) {
-                if (stale) return;
-                console.error("Failed to check if game exists:", e);
-                setState(S2States.NEW_UPDATE);
-            }
-        })();
+        const args = { appName: "Savage 2", profile };
+        invoke<string>("get_install_path", args).then(v => { if (!stale) setInstallPath(v); }).catch(() => {});
+        invoke<string>("get_profile_location", { profile }).then(v => { if (!stale) setDownloadLocation(v || null); }).catch(() => {});
+        const asset = releaseData.assets[0];
+        if (asset) invoke<string | null>("fetch_last_modified", { url: asset.download_url })
+            .then(v => { if (!stale) setReleaseDate(v); }).catch(() => {});
         return () => { stale = true; };
-    }, [releaseData, installedVersion, latestVersion, snapshotUpdate, state]);
+    }, [profile, releaseData, isIdle]);
 
     // Sync the tray "Play" submenu item enabled state with install status
     useEffect(() => {
@@ -285,74 +222,13 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
     // Listen for the game-exited event from the backend to transition out of PLAYING
     useEffect(() => {
         const unlisten = listen<string>("game-exited", (event) => {
-            if (event.payload === profile) {
+            if (event.payload === profile && (phase.current === S2States.PLAYING || phase.current === S2States.LOADING)) {
                 setState(S2States.AVAILABLE);
             }
         });
 
         return () => { unlisten.then(fn => fn()); };
     }, [profile]);
-
-    // On mount, recover from a stale PLAYING state (e.g. the game exited while
-    // this component was unmounted and the game-exited event was missed).
-    useEffect(() => {
-        if (state === S2States.PLAYING) {
-            invoke<boolean>("is_game_running", { profile }).then(running => {
-                if (!running) {
-                    setState(S2States.AVAILABLE);
-                }
-            }).catch(() => {});
-        }
-    }, []);
-
-    // Periodically poll for new game versions and notify the user
-    useEffect(() => {
-        if (!releaseData) return;
-
-        const POLL_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
-
-        let stale = false;
-        const poll = async () => {
-            // Only poll when the game is installed and idle
-            if (state !== S2States.AVAILABLE) return;
-
-            try {
-                const { version, update } = await readReleaseStatus(releaseData);
-                if (stale) return;
-                // The existence effect owns state transitions and deduplicates notifications.
-                setSnapshotUpdate(update);
-                setLatestVersion(version);
-            } catch (e) {
-                // Silently ignore poll failures (no network, etc.)
-            }
-        };
-
-        const interval = setInterval(poll, POLL_INTERVAL_MS);
-        return () => { stale = true; clearInterval(interval); };
-    }, [releaseData, state, installedVersion]);
-
-    if (!releaseData) {
-        return {
-            state,
-            play: async () => {},
-            connectToServer: async () => {},
-            watchReplay: async () => {},
-            stopGame: async () => {},
-            download: async () => {},
-            cancel: async () => {},
-            uninstall: async () => {},
-            revealFolder: async () => {},
-            checkForUpdates: async () => {},
-            changeInstallLocation: async () => {},
-            verifyInstallation: async () => {},
-            verificationWarning: false,
-            installedVersion: null,
-            latestVersion: null,
-            installPath: null,
-            downloadLocation: null,
-            releaseDate: null,
-        };
-    }
 
     const rememberInstalledVersion = async (version: string | null) => {
         if (!version) return;
@@ -361,7 +237,6 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
         } catch (e) {
             console.error("Failed to save installed version:", e);
         }
-        setSnapshotUpdate(null);
         setLatestVersion(version);
         setInstalledVersion(version);
     };
@@ -705,36 +580,7 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
         }
     };
 
-    const checkForUpdates = async () => {
-        if (!releaseData) return;
-
-        try {
-            // Detect the installed version (runs exe + parses console.log)
-            const detected = await invoke("detect_installed_version", {
-                appName: "Savage 2",
-                profile
-            }) as string | null;
-
-            setInstalledVersion(detected);
-
-            // Fetch the latest remote version
-            const { version: remote, update } = await readReleaseStatus(releaseData);
-            setSnapshotUpdate(update);
-
-            setLatestVersion(remote);
-
-            if (!detected) {
-                setState(S2States.NEW_UPDATE);
-            } else if (detected !== remote || update) {
-                setState(S2States.UPDATE_AVAILABLE);
-            } else {
-                setState(S2States.AVAILABLE);
-            }
-        } catch (e) {
-            showErrorDialog(e as string);
-            console.error(e);
-        }
-    };
+    const checkForUpdates = () => refresh(true);
 
     const verifyInstallation = async () => {
         if (!releaseData) return;
@@ -798,18 +644,9 @@ export const useS2Version = (releaseData: ExtendedReleaseData | undefined, profi
                 });
                 setDownloadLocation(selected);
 
-                // Re-check if the game exists at the new location
-                const gameExists = await invoke("exists", {
-                    appName: "Savage 2",
-                    profile
-                });
-                if (!gameExists) {
-                    setState(S2States.NEW_UPDATE);
-                } else if (installedVersion && latestVersion && (installedVersion !== latestVersion || snapshotUpdate)) {
-                    setState(S2States.UPDATE_AVAILABLE);
-                } else {
-                    setState(S2States.AVAILABLE);
-                }
+                const path = await invoke<string>("get_install_path", { appName: "Savage 2", profile });
+                setInstallPath(path);
+                await refresh();
             }
         } catch (e) {
             showErrorDialog(e as string);

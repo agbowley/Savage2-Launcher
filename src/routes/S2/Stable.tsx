@@ -1,14 +1,14 @@
 import LaunchPage from "@app/components/Launch/LaunchPage";
 import { useS2Release } from "@app/hooks/useS2Release";
-import { useS2Version } from "@app/hooks/useS2Version";
+import { useChannelVersion } from "@app/hooks/S2VersionsProvider";
 import StableS2Icon from "@app/assets/s2icon-stable.png";
 import StableS2Banner from "@app/assets/Banner/Stable.png";
 import { useTranslation } from "react-i18next";
 
 function StableS2Page() {
     const { t } = useTranslation("launch");
-    const { data: releaseData, error, isSuccess, isLoading } = useS2Release("stable");
-    const S2Version = useS2Version(releaseData, "stable");
+    const { error, isSuccess, isLoading } = useS2Release("stable");
+    const S2Version = useChannelVersion("stable");
 
     if (isLoading) return t("loading", { ns: "common" });
 

@@ -1,5 +1,6 @@
-import { ReleaseChannels, useS2Release } from "@app/hooks/useS2Release";
-import { S2States, useS2Version } from "@app/hooks/useS2Version";
+import { ReleaseChannels } from "@app/hooks/useS2Release";
+import { useChannelVersion } from "@app/hooks/S2VersionsProvider";
+import { S2States } from "@app/hooks/useS2Version";
 import BaseVersion from "./Base";
 import NightlyS2Icon from "@app/assets/s2icon-nightly.png";
 import StableS2Icon from "@app/assets/s2icon-stable.png";
@@ -14,8 +15,7 @@ interface Props {
 
 const S2Version: React.FC<Props> = ({ channel }: Props) => {
     const { t } = useTranslation("launch");
-    const { data: releaseData } = useS2Release(channel);
-    const { state, installedVersion, latestVersion, task, play, download } = useS2Version(releaseData, channel);
+    const { state, installedVersion, latestVersion, task, play, download } = useChannelVersion(channel);
     const currentTask = useCurrentTask();
 
     function getChannelIcon() {

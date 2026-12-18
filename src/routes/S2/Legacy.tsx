@@ -1,14 +1,14 @@
 import LaunchPage from "@app/components/Launch/LaunchPage";
 import { useS2Release } from "@app/hooks/useS2Release";
-import { useS2Version } from "@app/hooks/useS2Version";
+import { useChannelVersion } from "@app/hooks/S2VersionsProvider";
 import LegacyS2Icon from "@app/assets/s2icon-legacy.png";
 import LegacyS2Banner from "@app/assets/Banner/Legacy.png";
 import { useTranslation } from "react-i18next";
 
 function LegacyS2Page() {
     const { t } = useTranslation("launch");
-    const { data: releaseData, error, isSuccess, isLoading } = useS2Release("legacy");
-    const S2Version = useS2Version(releaseData, "legacy");
+    const { error, isSuccess, isLoading } = useS2Release("legacy");
+    const S2Version = useChannelVersion("legacy");
 
     if (isLoading) return t("loading", { ns: "common" });
 

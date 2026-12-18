@@ -54,6 +54,12 @@ jobs:
       - name: Check game release selection
         run: node --test tools/launcher-snapshot.test.mjs
 
+      - name: Check Beta update UI with a simulated local Tauri backend
+        run: |
+          npm run front:build
+          npx --no-install playwright-core install --with-deps chromium
+          node --test tools/beta-update-ui.test.mjs
+
   # -----------------------------------------------------------
   #  Build matrix – one job per platform / architecture
   # -----------------------------------------------------------
