@@ -153,7 +153,7 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
         assert.equal(await page.getByText("Installing",{exact:true}).count(),0);
         assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
         await wait("Check for a Windows approval prompt",8000);
-        const setup = (setupStep,current=0) => emit("progress_info",{state:"setup",current,total:0,canCancel:false,setupStep});
+        const setup = (setupStep,current=0,total=0) => emit("progress_info",{state:"setup",current,total,canCancel:false,setupStep});
         await setup("running");
         await wait("Setup is running…");
         await wait("Setup running · progress unavailable",8000);
@@ -164,10 +164,61 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
         assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
         await setup("running");
         await wait("Setup is running…");
+        const mb = 1024 * 1024;
+        const bar = page.getByRole("progressbar").first();
+        await setup("staged",0,100*mb);
+        await wait("≈0%");
+        assert.equal(await bar.getAttribute("aria-valuenow"),"0");
+        await page.waitForTimeout(1100);
+        await setup("staged",25*mb,100*mb);
+        await wait("25.00 MB / 100.00 MB");
+        await wait(/≈ .*MB\/s · ETA \d+:\d{2}/);
+        assert.equal(await bar.getAttribute("aria-valuenow"),"25");
+        await page.locator('a[href="/S2/nightly"]').first().press("Enter");
+        const button = page.getByRole("button",{name:/Game files/i}).first();
+        await button.waitFor();
+        assert.equal(await button.evaluate(el => el.style.getPropertyValue("--progress")),"25%");
+        for (const [width,height] of [[1000,575],[1250,700]]) {
+            await page.setViewportSize({width,height});
+            assert.match(await button.innerText(),/ETA/);
+            assert.ok(await button.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+        }
+        // A resumed transfer must not count the existing files towards speed.
+        await setup("staged",120*mb,5729592489);
+        await wait("≈2.1%");
+        assert.doesNotMatch(await button.innerText(),/ETA/);
+        await page.waitForTimeout(1100);
+        await setup("staged",134144328,5729592489);
+        await wait("≈2.3%");
+        assert.match(await button.innerText(),/MB\/s · ETA/);
+        if (process.env.S2_PROGRESS_SCREENSHOT) {
+            await page.waitForTimeout(350);
+            await button.screenshot({path:process.env.S2_PROGRESS_SCREENSHOT});
+        }
+        await button.click();
+        await wait("Game files · waiting",8000);
+        const noEstimate = async () => assert.equal(await page.getByText(/ETA \d/).count(),0);
+        await noEstimate();
+        await setup("staged",150*mb,5729592489);
+        await wait("≈2.7%");
+        await noEstimate();
+        await page.waitForTimeout(1000);
+        await setup("staged",155*mb,5729592489);
+        await wait(/MB\/s · ETA/);
+        await setup("staged",100*mb,5729592489);
+        await wait("≈1.8%");
+        await noEstimate();
         // A bridge-aware setup turns Downloading into Installing only on a real phase.
         await game("downloading",3072,4096,false);
         await wait("3 KB / 4 KB");
         assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
+        await page.waitForTimeout(1000);
+        await game("downloading",3584,4096,false);
+        await wait("87.5%");
+        await wait(/B\/s · ETA/);
+        await game("downloading",4096,4096,false);
+        await wait("100%");
+        await noEstimate();
         await game("installing");
         await wait("Installing");
         await emit("progress_info",{state:"installing",current:0,total:0,canCancel:false,setupStep:"windows"});

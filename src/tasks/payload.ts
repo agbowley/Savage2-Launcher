@@ -15,7 +15,7 @@ export interface TaskPayload {
     activityAt?: number;
     current: number;
     total: number;
-    /** Bytes per second (smoothed). Only meaningful when state === "downloading". */
+    /** Bytes per second (smoothed). Estimated from file growth for older setup versions. */
     speed: number;
 }
 
@@ -30,38 +30,22 @@ interface SpeedSample {
     bytes: number;
     time: number; // performance.now()
 }
-const speedState = new Map<string, { samples: SpeedSample[]; lastSpeed: number }>();
+const speedState = new Map<string, SpeedSample[]>();
+export const QUIET_THRESHOLD_MS = 6000;
 
-const SPEED_WINDOW_MS = 3000; // rolling 3-second window for smoothing
-
-/** Compute a smoothed download speed from recent samples. */
 function computeSpeed(uuid: string, currentBytes: number): number {
     const now = performance.now();
-    let state = speedState.get(uuid);
-    if (!state) {
-        state = { samples: [], lastSpeed: 0 };
-        speedState.set(uuid, state);
-    }
-
-    state.samples.push({ bytes: currentBytes, time: now });
-
-    // Prune samples outside the window
-    const cutoff = now - SPEED_WINDOW_MS;
-    state.samples = state.samples.filter(s => s.time >= cutoff);
-
-    if (state.samples.length < 2) {
-        return state.lastSpeed; // not enough data yet
-    }
-
-    const oldest = state.samples[0];
-    const newest = state.samples[state.samples.length - 1];
-    const elapsed = (newest.time - oldest.time) / 1000; // seconds
-    if (elapsed <= 0) return state.lastSpeed;
-
-    const speed = (newest.bytes - oldest.bytes) / elapsed;
-    state.lastSpeed = speed;
-    return speed;
+    const samples = (speedState.get(uuid) ?? []).filter(sample => now - sample.time <= 8000);
+    samples.push({ bytes: currentBytes, time: now });
+    speedState.set(uuid, samples);
+    const elapsed = now - samples[0].time;
+    return elapsed >= 750 ? (currentBytes - samples[0].bytes) * 1000 / elapsed : 0;
 }
+
+export const isStaged = (payload: TaskPayload) =>
+    payload.state === "setup" && payload.setupStep === "staged";
+
+const isTransfer = (payload: TaskPayload) => payload.state === "downloading" || isStaged(payload);
 
 const createPayload = (task: IBaseTask) => {
     const initialPayload: TaskPayload = {
@@ -99,7 +83,8 @@ const usePayload = (uuid?: string) => {
 const calculatePayloadPercentage = (payload?: TaskPayload): number | undefined => {
     if (!payload) return undefined;
 
-    return payload.state === "downloading" && payload.total > 0 && payload.current <= payload.total
+    return isTransfer(payload) && Number.isFinite(payload.total) && payload.total > 0 &&
+        payload.current >= 0 && payload.current <= payload.total
         ? (payload.current / payload.total) * 100 : undefined;
 };
 
@@ -120,15 +105,15 @@ const updatePayload = (payload: TaskPayload) => {
 
     const previous = store.getState()[current.taskUUID];
     if (!previous) return;
-    const sameTransfer = previous.state === "downloading" &&
-        previous.setupDownload === payload.setupDownload && payload.current >= previous.current;
-    if (!sameTransfer) speedState.delete(current.taskUUID);
-
     const changed = previous.state !== payload.state || previous.current !== payload.current ||
         previous.total !== payload.total || previous.setupDownload !== payload.setupDownload ||
         previous.canCancel !== payload.canCancel || previous.setupStep !== payload.setupStep;
     if (!changed) return;
-    const speed = payload.state === "downloading"
+    const sameTransfer = previous.state === payload.state && previous.setupStep === payload.setupStep &&
+        previous.setupDownload === payload.setupDownload && previous.total === payload.total &&
+        payload.current >= previous.current && Date.now() - (previous.activityAt ?? 0) < QUIET_THRESHOLD_MS;
+    if (!sameTransfer) speedState.delete(current.taskUUID);
+    const speed = isTransfer(payload)
         ? computeSpeed(current.taskUUID, payload.current)
         : 0;
 

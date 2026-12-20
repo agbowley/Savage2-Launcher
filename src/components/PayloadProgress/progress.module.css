@@ -4,6 +4,7 @@
 
 .download_info {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     width: 100%;
@@ -13,7 +14,7 @@
 .download_left {
     display: flex;
     align-items: center;
-    gap: 0;
+    gap: 4px;
     white-space: nowrap;
 }
 
@@ -31,6 +32,7 @@
 }
 
 .download_speed {
+    text-transform: none;
     color: #2ED9FF;
     font-size: 12px;
     font-weight: 600;
@@ -40,4 +42,23 @@
 
 .download_compact {
     white-space: nowrap;
+}
+.transfer {
+    display: flex;
+    flex-direction: column;
+    line-height: 16px;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.rate {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: none;
+    white-space: nowrap;
+}
+
+div:has(> .transfer) {
+    padding-block: 8px;
+    min-height: 48px;
 }

@@ -62,11 +62,11 @@ const Button: React.FC<ButtonProps> = (props: ButtonProps) => {
         height: props.height,
         ...props.style,
 
-        "--progress": props.progress ? `${props.progress}%` : undefined
+        "--progress": props.progress != null ? `${props.progress}%` : undefined
     } as ButtonCSS;
 
     return <button className={[styles.button, colorClass, props.compact ? styles.compact : "", props.className].join(" ")} style={newStyles} onClick={props.onClick} onMouseEnter={props.onMouseEnter} onMouseLeave={props.onMouseLeave} disabled={props.disabled}>
-        <div className={styles.top}>{props.children}</div>
+        <div className={styles.top} aria-hidden="true">{props.children}</div>
         <div className={styles.bottom}>{props.children}</div>
     </button>;
 };

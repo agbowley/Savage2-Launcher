@@ -22,34 +22,8 @@ function Queue() {
     const payload = usePayload(currentTask?.taskUUID);
     const { entries: historyEntries, clearHistory } = useDownloadHistory();
 
-    function getProgressValue() {
-        if (payload?.state !== "downloading") {
-            return null;
-        }
-
-        const percentage = calculatePayloadPercentage(payload);
-        if (percentage == null || !Number.isFinite(percentage) || percentage <= 0) {
-            return null;
-        }
-
-        return Math.min(percentage, 99.9);
-    }
-
-    function getProgressWidth() {
-        if (payload?.state !== "downloading") {
-            return undefined;
-        }
-
-        const percentage = calculatePayloadPercentage(payload);
-        if (percentage == null || !Number.isFinite(percentage)) {
-            return undefined;
-        }
-
-        return `${Math.min(Math.max(percentage, 0), 100)}%`;
-    }
-
-    const progressValue = getProgressValue();
-    const progressWidth = getProgressWidth();
+    const progressValue = calculatePayloadPercentage(payload) ?? null;
+    const progressWidth = progressValue == null ? undefined : progressValue + "%";
     const isIndeterminate = currentTask != null && progressValue === null;
 
     return <div className={styles.page}>

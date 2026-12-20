@@ -60,7 +60,7 @@ const Sidebar: React.FC = () => {
             onClick={handleVersionClick}
         >
             {isUpdating
-                ? <PayloadProgress payload={progress} />
+                ? <PayloadProgress payload={progress} sidebar />
                 : <>v{launcherVersion}{hasUpdate && <WarningIcon />}</>
             }
         </div>

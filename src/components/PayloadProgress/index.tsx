@@ -1,4 +1,4 @@
-import { TaskPayload } from "@app/tasks/payload";
+import { calculatePayloadPercentage, isStaged, QUIET_THRESHOLD_MS, TaskPayload } from "@app/tasks/payload";
 import Spinner from "@app/components/Spinner";
 import styles from "./progress.module.css";
 import { useEffect, useState } from "react";
@@ -8,6 +8,7 @@ interface Props {
     payload?: TaskPayload;
     defaultText?: string;
     fullMode?: boolean;
+    sidebar?: boolean;
 }
 
 /** Format bytes into a human-readable string (e.g. "1.23 GB", "456 MB"). */
@@ -27,9 +28,14 @@ function formatSpeed(bytesPerSec: number): string {
     return `${(bytesPerSec / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
 }
 
-const QUIET_THRESHOLD_MS = 6000;
+function formatDuration(seconds: number): string {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    return (hours ? hours + ":" + pad(minutes) : minutes) + ":" + pad(seconds % 60);
+}
 
-const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode }: Props) => {
+const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode, sidebar }: Props) => {
     const { t } = useTranslation("launch");
     const activityAt = payload?.activityAt;
     const [quiet, setQuiet] = useState(false);
@@ -48,33 +54,45 @@ const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode }: Pr
 
     if (!payload) return <span>{defaultText || t("loading", { ns: "common" })}</span>;
 
-    if (payload.state === "downloading") {
-        const hasTotal = payload.total > 0 && payload.current <= payload.total;
-        const percent = hasTotal ? Math.floor(payload.current / payload.total * 100) : undefined;
-        const state = quiet
-            ? t("download_waiting_data")
-            : t(payload.setupDownload ? "downloading_setup" : "downloading");
-        const metric = payload.current > 0
-            ? formatBytes(payload.current) + (hasTotal ? " / " + formatBytes(payload.total) : "")
-            : null;
-        return <span className={fullMode ? styles.download_info : styles.download_compact}>
+    const staged = isStaged(payload);
+    if (payload.state === "downloading" || staged) {
+        const percent = calculatePayloadPercentage(payload);
+        const state = staged
+            ? percent == null
+                ? t(quiet ? "setup_staged_quiet" : "setup_staged", { size: formatBytes(payload.current) })
+                : t(quiet ? "game_files_waiting" : "game_files_progress")
+            : quiet ? t("download_waiting_data") : t(payload.setupDownload ? "downloading_setup" : "downloading");
+        const metric = percent != null ? formatBytes(payload.current) + " / " + formatBytes(payload.total)
+            : !staged && payload.current > 0 ? formatBytes(payload.current) : null;
+        const showRate = !quiet && payload.speed > 0 && Number.isFinite(payload.speed) && percent !== 100;
+        const eta = showRate && percent != null
+            ? formatDuration(Math.ceil((payload.total - payload.current) / payload.speed)) : null;
+        const detail = showRate && <span className={fullMode ? styles.download_speed : styles.rate}>
+            {staged && "≈ "}{formatSpeed(payload.speed)}{eta && " · " + t("transfer_eta", { time: eta })}
+        </span>;
+        const label = <>
+            <span aria-live="polite">{state}</span>
+            {percent != null && <span> {staged && "≈"}{sidebar ? Math.floor(percent) : Math.floor(percent * 10) / 10}%</span>}
+            {!fullMode && percent == null && metric && <span> · {metric}</span>}
+        </>;
+        if (sidebar) return <span className={styles.download_compact}>{label}</span>;
+        if (!fullMode) return <span className={styles.transfer}>
+            <span>{label}</span>
+            {detail}
+        </span>;
+        return <span className={styles.download_info}>
             <span className={styles.download_left}>
-                {fullMode && <Spinner size={12} color={"#2ED9FF"} className={styles.spinner} />}
-                <span aria-live="polite">{state}</span>
-                {!fullMode && percent != null && <span> {percent}%</span>}
-                {!fullMode && percent == null && metric && <span> · {metric}</span>}
+                <Spinner size={12} color={"#2ED9FF"} className={styles.spinner} />
+                {label}
             </span>
-            {fullMode && <span className={styles.download_right}>
+            <span className={styles.download_right}>
                 {metric && <span className={styles.download_size}>{metric}</span>}
-                {!quiet && payload.speed > 0 && <span className={styles.download_speed}>{formatSpeed(payload.speed)}</span>}
-            </span>}
+                {detail}
+            </span>
         </span>;
     }
 
     if (payload.state === "setup") {
-        if (payload.setupStep === "staged") {
-            return <span>{t(quiet ? "setup_staged_quiet" : "setup_staged", { size: formatBytes(payload.current) })}</span>;
-        }
         if (payload.setupStep === "running") {
             return <span aria-live="polite">{t(quiet ? "setup_no_metrics" : "setup_running")}</span>;
         }

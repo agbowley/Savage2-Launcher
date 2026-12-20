@@ -122,7 +122,7 @@ fn run_elevated_and_wait(
                             if let Some(update) = monitor.poll(std::time::Instant::now()) {
                                 if previous.as_ref() == Some(&update) { continue; }
                                 if local && matches!(update.state, "downloading" | "pending") { continue; }
-                                local |= update.state == "installing";
+                                local |= monitor.bridged() && update.state == "installing";
                                 let _ = app.emit_all("progress_info", serde_json::json!({
                                     "state": update.state, "current": update.current, "total": update.total,
                                     "canCancel": false, "setupStep": update.step,
@@ -392,6 +392,7 @@ impl S2AppProfile {
             let install_dir = self.get_folder();
             let installer = installer_path.to_str().ok_or("Invalid installer path")?.to_owned();
             let expected = if self.beta { Some(beta::installer_snapshot(installer_url)?) } else { None };
+            let installer_url = installer_url.to_owned();
             let app = app.clone();
             let cancel = cancel.clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -406,7 +407,11 @@ impl S2AppProfile {
                     "current": 0, "total": 0, "canCancel": false,
                 }));
                 if cancel.is_cancelled() { return Err("CANCELLED".into()); }
-                let progress = expected.as_ref().map(|_| (&app, silent_setup::Monitor::new(&install_dir, mapping.as_ref())));
+                let progress = expected.as_ref().map(|_| {
+                    let monitor = silent_setup::Monitor::new(&install_dir, mapping.as_ref())
+                        .with_manifest(installer_url, cancel.clone());
+                    (&app, monitor)
+                });
                 run_elevated_and_wait(&installer, &args, progress)?;
 
                 if let Some(expected) = expected {

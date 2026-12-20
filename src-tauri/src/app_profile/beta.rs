@@ -115,6 +115,17 @@ pub async fn installer_hash(url: &str, cancel: &CancelToken) -> Result<String, S
     descriptor_hash(&bytes, &id)
 }
 
+/// Optional display data only. Use the immutable sibling of the installer,
+/// never the current channel or a total from a different publication.
+#[cfg(windows)]
+pub(super) async fn installer_manifest(url: &str, cancel: &CancelToken) -> Option<Manifest> {
+    installer_snapshot(url).ok()?;
+    let base = url.strip_suffix(INSTALLER)?;
+    let bytes = get(&client().ok()?, &format!("{base}manifest.json"), 8 << 20, cancel, |_| {})
+        .await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 pub fn snapshot(url: &str) -> Result<&str, String> {
     let platform = if cfg!(windows) {
         "wb6/i686"

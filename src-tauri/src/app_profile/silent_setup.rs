@@ -1,5 +1,7 @@
 //! Display-only IPC from the silent Windows Beta installer. This is not a
 //! trust boundary: completion comes from the process handle and disk checks.
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, sync::mpsc, time::Duration};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
 const MAGIC: u32 = 0x53325031;
@@ -126,7 +128,26 @@ pub fn arguments(destination: &str, mapping: Option<&Mapping>) -> String {
 
 /// Pre-bridge installers (including 2.2.6.24) stage game data here.
 /// This is a gauge of bytes currently on disk, never proof of completion.
-fn staged_bytes(root: &std::path::Path) -> Option<u64> {
+struct Plan {
+    slots: HashMap<String, u64>,
+    total: u64,
+}
+
+impl Plan {
+    fn from_manifest(manifest: super::Manifest) -> Option<Self> {
+        let mut slots = HashMap::new();
+        let mut total = 0u64;
+        // The updater names .new slots by the SHA-256 of the relative name.
+        // Only count slots from this publication, including resumed bytes.
+        for (name, entry) in manifest.files {
+            total = total.checked_add(entry.size)?;
+            slots.insert(hex::encode(Sha256::digest(name.as_bytes())), entry.size);
+        }
+        (total > 0 && total <= MAX_SAFE_JS_INTEGER).then_some(Self { slots, total })
+    }
+}
+
+fn staged_bytes(root: &std::path::Path, plan: Option<&Plan>) -> Option<u64> {
     use std::os::windows::fs::MetadataExt;
     let state = root.join(".s2-update");
     const REPARSE: u32 = 0x400;
@@ -141,26 +162,65 @@ fn staged_bytes(root: &std::path::Path) -> Option<u64> {
         let name = entry.file_name();
         let Some(key) = name.to_str().and_then(|s| s.strip_suffix(".new")) else { continue };
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+        let limit = match plan {
+            Some(plan) => match plan.slots.get(key) {
+                Some(&size) => size,
+                None => continue,
+            },
+            None => u64::MAX,
+        };
         let meta = entry.path().symlink_metadata().ok()?;
         if meta.is_file() && meta.file_attributes() & REPARSE == 0 {
-            total = total.checked_add(meta.len())?;
+            total = total.checked_add(meta.len().min(limit))?;
         }
     }
     (total <= MAX_SAFE_JS_INTEGER).then_some(total)
 }
 
+// A retry may start with a receipt or journal from an earlier attempt.
+fn markers(root: &std::path::Path) -> [Option<std::time::SystemTime>; 2] {
+    ["pending.json", "installed.json"].map(|name| {
+        root.join(".s2-update").join(name).symlink_metadata().ok()
+            .filter(|m| m.is_file()).and_then(|m| m.modified().ok())
+    })
+}
+
 pub struct Monitor<'a> {
+    markers: [Option<std::time::SystemTime>; 2],
     root: &'a std::path::Path,
     mapping: Option<&'a Mapping>,
     last_scan: std::time::Instant,
-    staged: Option<u64>,
+    plan_rx: Option<mpsc::Receiver<Plan>>,
+    plan: Option<Plan>,
+    applying: bool,
+    staged: (u64, u64),
     bridged: bool,
 }
 
 impl<'a> Monitor<'a> {
     pub fn new(root: &'a std::path::Path, mapping: Option<&'a Mapping>) -> Self {
-        Self { root, mapping, last_scan: std::time::Instant::now(),
-            staged: staged_bytes(root), bridged: false }
+        Self { root, mapping, markers: markers(root), last_scan: std::time::Instant::now(),
+            staged: (0, 0), plan_rx: None, plan: None, applying: false, bridged: false }
+    }
+
+    pub fn with_manifest(mut self, url: String, cancel: crate::utils::CancelToken) -> Self {
+        let (tx, rx) = mpsc::channel();
+        self.plan_rx = Some(rx);
+        // Never delay setup for display metadata. The signed updater remains
+        // responsible for verification and the process exit decides success.
+        tauri::async_runtime::spawn(async move {
+            let fetch = super::beta::installer_manifest(&url, &cancel);
+            if let Ok(Some(manifest)) = tokio::time::timeout(Duration::from_secs(8), fetch).await {
+                if let Some(plan) = Plan::from_manifest(manifest) {
+                    let _ = tx.send(plan);
+                }
+            }
+        });
+        self
+    }
+
+    pub fn bridged(&self) -> bool {
+        self.bridged
     }
 
     pub fn poll(&mut self, now: std::time::Instant) -> Option<Progress> {
@@ -168,13 +228,31 @@ impl<'a> Monitor<'a> {
             self.bridged = true;
             return Some(frame);
         }
-        if self.bridged || now.duration_since(self.last_scan).as_secs() < 1 { return None; }
+        if self.bridged || self.applying || now.duration_since(self.last_scan).as_secs() < 1 {
+            return None;
+        }
         self.last_scan = now;
-        let bytes = staged_bytes(self.root)?;
-        let previous = self.staged.replace(bytes)?;
-        if previous == bytes { return None; }
-        Some(Progress { state: "setup", step: if bytes == 0 { "running" } else { "staged" },
-            current: bytes, total: 0 })
+        if let Some(rx) = self.plan_rx.take() {
+            match rx.try_recv() {
+                Ok(plan) => self.plan = Some(plan),
+                Err(mpsc::TryRecvError::Empty) => self.plan_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        // Committing renames slots into place. Do not show a backwards transfer.
+        let current = markers(self.root);
+        let changed = current.iter().zip(&self.markers).any(|(a, b)| a.is_some() && a != b);
+        self.markers = current;
+        if changed {
+            self.applying = true;
+            return Some(Progress { state: "installing", step: "files", current: 0, total: 0 });
+        }
+        let bytes = staged_bytes(self.root, self.plan.as_ref())?;
+        let total = self.plan.as_ref().map_or(0, |plan| plan.total);
+        if self.staged == (bytes, total) { return None; }
+        self.staged = (bytes, total);
+        Some(Progress { state: "setup", step: if bytes == 0 && total == 0 { "running" } else { "staged" },
+            current: bytes, total })
     }
 }
 
@@ -196,7 +274,7 @@ mod tests {
         let tick = |n| start + Duration::from_secs(n);
         fs::write(state.join("unrelated.new"), b"ignored").unwrap();
         fs::write(state.join(format!("{}.resume", "a".repeat(64))), b"ignored").unwrap();
-        assert_eq!(monitor.poll(tick(1)), None);
+        assert_eq!(monitor.poll(tick(1)).unwrap().current, 3);
         fs::write(&slot, b"resumed").unwrap();
         assert_eq!(monitor.poll(tick(1)), None);
         assert_eq!(monitor.poll(tick(2)), Some(Progress { state: "setup", step: "staged", current: 7, total: 0 }));
@@ -210,6 +288,56 @@ mod tests {
         assert_eq!(monitor.poll(tick(4)).unwrap().state, "installing");
         record.seq.store(1, SeqCst);
         assert_eq!(monitor.poll(tick(5)), None);
+    }
+
+    #[test]
+    fn staged_progress_counts_only_the_pinned_files_and_stops_at_commit() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".s2-update");
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("installed.json"), "old receipt").unwrap();
+        fs::write(state.join("pending.json"), "old journal").unwrap();
+        let slot = |name: &str| state.join(format!("{}.new", hex::encode(Sha256::digest(name))));
+        fs::write(slot("game/resources0.s2z"), [0; 40]).unwrap();
+        fs::write(slot("stale"), [0; 200]).unwrap();
+        let manifest = serde_json::from_str(r#"{"version":"1","files":{
+            "game/resources0.s2z":{"size":80,"sha256":"a"},
+            "savage2.exe":{"size":20,"sha256":"b"}}}"#).unwrap();
+        let mut monitor = Monitor::new(root.path(), None);
+        let (tx, rx) = mpsc::channel();
+        monitor.plan_rx = Some(rx);
+        let tick = |s| std::time::Instant::now() + Duration::from_secs(s);
+        assert_eq!(monitor.poll(tick(1)).unwrap().total, 0);
+        fs::remove_file(state.join("pending.json")).unwrap();
+        tx.send(Plan::from_manifest(manifest).unwrap()).unwrap();
+        let sample = monitor.poll(tick(2)).unwrap();
+        assert_eq!((sample.current, sample.total), (40, 100));
+        fs::write(slot("game/resources0.s2z"), [0; 125]).unwrap();
+        assert_eq!(monitor.poll(tick(3)).unwrap().current, 80);
+        fs::write(state.join("pending.json"), "[]").unwrap();
+        fs::remove_file(slot("game/resources0.s2z")).unwrap();
+        assert_eq!(monitor.poll(tick(4)).unwrap().state, "installing");
+        assert_eq!(monitor.poll(tick(5)), None);
+    }
+
+    #[test]
+    #[ignore = "requires S2_QA_MANIFEST_DIR containing published beta.json"]
+    fn published_beta_progress() {
+        let dir = std::path::PathBuf::from(std::env::var_os("S2_QA_MANIFEST_DIR").unwrap());
+        let bytes = std::fs::read(dir.join("beta.json")).unwrap();
+        let manifest: super::super::Manifest = serde_json::from_slice(&bytes).unwrap();
+        let expected: u64 = manifest.files.values().map(|entry| entry.size).sum();
+        let plan = Plan::from_manifest(manifest).unwrap();
+        assert_eq!(plan.total, expected);
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".s2-update");
+        std::fs::create_dir(&state).unwrap();
+        let (key, size) = plan.slots.iter().max_by_key(|(_, size)| *size).unwrap();
+        let partial = (size / 2).min(134_144_328);
+        std::fs::File::create(state.join(format!("{key}.new"))).unwrap().set_len(partial).unwrap();
+        assert_eq!(staged_bytes(root.path(), Some(&plan)), Some(partial));
+        assert!(partial > 0 && partial < plan.total);
     }
 
     #[test]

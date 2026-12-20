@@ -159,7 +159,7 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
             Object.assign(window.fixture, { fresh: true, folder: "C:/Games/Beta", receipt: null });
             window.fixture.poll();
         });
-        const install = page.getByRole("button", {name:/^Install /i}).first();
+        const install = page.getByRole("button", {name:/^Install$/i}).first();
         await install.click({timeout:5000});
         const modal = page.getByRole("dialog");
         await modal.getByRole("button", {name:"C:/Games/Beta"}).click({timeout:5000});
