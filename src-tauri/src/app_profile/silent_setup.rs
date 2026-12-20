@@ -124,9 +124,93 @@ pub fn arguments(destination: &str, mapping: Option<&Mapping>) -> String {
     format!("/S /D={destination}")
 }
 
+/// Pre-bridge installers (including 2.2.6.24) stage game data here.
+/// This is a gauge of bytes currently on disk, never proof of completion.
+fn staged_bytes(root: &std::path::Path) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    let state = root.join(".s2-update");
+    const REPARSE: u32 = 0x400;
+    match state.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Ok(m) if m.is_dir() && m.file_attributes() & REPARSE == 0 => {}
+        _ => return None,
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(state).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str().and_then(|s| s.strip_suffix(".new")) else { continue };
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+        let meta = entry.path().symlink_metadata().ok()?;
+        if meta.is_file() && meta.file_attributes() & REPARSE == 0 {
+            total = total.checked_add(meta.len())?;
+        }
+    }
+    (total <= MAX_SAFE_JS_INTEGER).then_some(total)
+}
+
+pub struct Monitor<'a> {
+    root: &'a std::path::Path,
+    mapping: Option<&'a Mapping>,
+    last_scan: std::time::Instant,
+    staged: Option<u64>,
+    bridged: bool,
+}
+
+impl<'a> Monitor<'a> {
+    pub fn new(root: &'a std::path::Path, mapping: Option<&'a Mapping>) -> Self {
+        Self { root, mapping, last_scan: std::time::Instant::now(),
+            staged: staged_bytes(root), bridged: false }
+    }
+
+    pub fn poll(&mut self, now: std::time::Instant) -> Option<Progress> {
+        if let Some(frame) = self.mapping.and_then(Mapping::read) {
+            self.bridged = true;
+            return Some(frame);
+        }
+        if self.bridged || now.duration_since(self.last_scan).as_secs() < 1 { return None; }
+        self.last_scan = now;
+        let bytes = staged_bytes(self.root)?;
+        let previous = self.staged.replace(bytes)?;
+        if previous == bytes { return None; }
+        Some(Progress { state: "setup", step: if bytes == 0 { "running" } else { "staged" },
+            current: bytes, total: 0 })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_progress_is_local_throttled_and_yields_to_the_bridge() {
+        use std::{fs, time::{Instant, Duration}};
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".s2-update");
+        fs::create_dir(&state).unwrap();
+        let slot = state.join(format!("{}.new", "a".repeat(64)));
+        fs::write(&slot, b"old").unwrap();
+        let mapping = Mapping::create().unwrap();
+        let mut monitor = Monitor::new(root.path(), Some(&mapping));
+        let start = Instant::now();
+        let tick = |n| start + Duration::from_secs(n);
+        fs::write(state.join("unrelated.new"), b"ignored").unwrap();
+        fs::write(state.join(format!("{}.resume", "a".repeat(64))), b"ignored").unwrap();
+        assert_eq!(monitor.poll(tick(1)), None);
+        fs::write(&slot, b"resumed").unwrap();
+        assert_eq!(monitor.poll(tick(1)), None);
+        assert_eq!(monitor.poll(tick(2)), Some(Progress { state: "setup", step: "staged", current: 7, total: 0 }));
+        fs::remove_file(&slot).unwrap();
+        assert_eq!(monitor.poll(tick(3)).unwrap().step, "running");
+        let mut no_mapping = Monitor::new(root.path(), None);
+        fs::write(&slot, b"new").unwrap();
+        assert_eq!(no_mapping.poll(tick(4)).unwrap().current, 3);
+        let record = unsafe { &*mapping.view };
+        record.phase.store(3, SeqCst);
+        assert_eq!(monitor.poll(tick(4)).unwrap().state, "installing");
+        record.seq.store(1, SeqCst);
+        assert_eq!(monitor.poll(tick(5)), None);
+    }
 
     #[test]
     fn silent_switch_is_always_used_and_nonce_isolated() {

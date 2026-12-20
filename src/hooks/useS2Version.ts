@@ -43,6 +43,7 @@ export enum S2States {
     "LOADING",
     "NEW_UPDATE",
     "UPDATE_AVAILABLE",
+    "CHOOSING",
     "CHECKING"
 }
 
@@ -155,6 +156,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     const lastNotifiedVersion = useRef<string | null>(null);
 
     const isIdle = isIdleState(state);
+    const detectOnResume = useRef(false);
 
     // Read one coherent status. Only the newest request for this channel may publish;
     // don't use a displayed Play/Update change as a reason to start another read.
@@ -193,7 +195,9 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             if (token !== generation.current) return;
             // A temporary failure must not turn a known Update into Play. On
             // first load keep offline play available if existence was confirmed.
-            if (phase.current === S2States.CHECKING && exists !== undefined) {
+            if (exists === undefined) {
+                transition(S2States.ERROR);
+            } else if (phase.current === S2States.CHECKING) {
                 setInstalledVersion(installed);
                 transition(exists ? S2States.AVAILABLE : S2States.NEW_UPDATE);
             }
@@ -203,7 +207,12 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
 
     useEffect(() => {
         if (!isIdle) return;
-        void refresh();
+        if (detectOnResume.current) {
+            detectOnResume.current = false;
+            void refresh(true);
+        } else {
+            void refresh();
+        }
         const timer = setInterval(() => { void refresh(); }, 15 * 60 * 1000);
         return () => { ++generation.current; clearInterval(timer); };
     }, [isIdle, refresh]);
@@ -257,6 +266,10 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             task.onCancel = () => reject("CANCELLED");
             addTask(task);
         });
+        setVerificationWarning(task.skippedFiles.length > 0);
+        if (task.skippedFiles.length) {
+            throw i18n.t("files_not_verified", { count: task.skippedFiles.length });
+        }
         await rememberInstalledVersion(target.version);
         useDownloadHistory.getState().addEntry({
             game: "Savage 2",
@@ -266,8 +279,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             previousVersion: null,
             repairedFiles: task.repairedFiles,
         });
-        setVerificationWarning(task.skippedFiles.length > 0);
-        return task.skippedFiles;
+
     };
 
     const verifyBeforeLaunch = async (release: ExtendedReleaseData) => {
@@ -423,34 +435,17 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         const priorState = phase.current;
         setState(S2States.DOWNLOADING);
         try {
-            if (!await showInstallFolderDialog()) {
+            const location = await showInstallFolderDialog(profile);
+            if (!location) {
                 setState(priorState);
                 return;
             }
+            setDownloadLocation(location);
+            setInstallPath(location);
         } catch (e) {
             setState(priorState);
             showErrorDialog(e);
             return;
-        }
-
-        // If no profile-specific location is set, inherit the global one
-        try {
-            const profileLoc = await invoke("get_profile_location", {
-                profile
-            }) as string;
-            const globalLoc = await invoke("get_download_location") as string;
-
-            // get_profile_location falls back to global, so if they match
-            // and no explicit profile location was set, save the global as profile default
-            if (profileLoc === globalLoc) {
-                await invoke("set_profile_location", {
-                    profile,
-                    path: globalLoc
-                });
-            }
-            setDownloadLocation(profileLoc);
-        } catch {
-            // Continue anyway
         }
 
         try {
@@ -460,6 +455,13 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             const downloadVersion = target.version ?? latestVersion;
 
             const onSuccess = async () => {
+                if (task instanceof S2PatchUpdate && task.skippedFiles.length) {
+                    setVerificationWarning(true);
+                    setState(S2States.ERROR);
+                    await showErrorDialog(i18n.t("files_not_verified", { count: task.skippedFiles.length }));
+                    return;
+                }
+                setVerificationWarning(false);
                 await rememberInstalledVersion(downloadVersion);
 
                 // Log to download history
@@ -535,12 +537,11 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     };
 
     const uninstall = async () => {
-        if (!releaseData || state === S2States.DOWNLOADING || state === S2States.UNINSTALLING) return;
-
-        if (!await invoke("is_initialized")) return;
+        const priorState = phase.current;
+        if (priorState !== S2States.AVAILABLE && priorState !== S2States.UPDATE_AVAILABLE) return;
 
         const confirmed = await showUninstallDialog(`Savage 2 - ${getTranslatedChannelName(releaseData.channel)}`);
-        if (!confirmed) return;
+        if (!confirmed || phase.current !== priorState) return;
 
         setState(S2States.UNINSTALLING);
 
@@ -567,9 +568,8 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
                 }
             );
 
-            downloader.onError = () => {
-                setState(S2States.AVAILABLE);
-            };
+            downloader.onCancel = () => setState(priorState);
+            downloader.onError = () => setState(S2States.ERROR);
 
             addTask(downloader);
         } catch (e) {
@@ -593,7 +593,14 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         }
     };
 
-    const checkForUpdates = () => refresh(true);
+    const checkForUpdates = async () => {
+        if (phase.current === S2States.ERROR) {
+            detectOnResume.current = true;
+            setState(S2States.CHECKING);
+        } else {
+            await refresh(true);
+        }
+    };
 
     const verifyInstallation = async () => {
         if (!releaseData) return;
@@ -604,18 +611,11 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         try {
             const platformType = await type();
             const target = await resolveS2Release(releaseData, platformType);
-            const skipped = await repairFiles(releaseData.channel, target);
-            if (skipped.length > 0) {
-                showToast(
-                    i18n.t("verification_warning_toast"),
-                    i18n.t("files_not_verified", { count: skipped.length })
-                );
-            } else {
-                showToast(
-                    i18n.t("verification_complete"),
-                    i18n.t("all_files_verified_success")
-                );
-            }
+            await repairFiles(releaseData.channel, target);
+            showToast(
+                i18n.t("verification_complete"),
+                i18n.t("all_files_verified_success")
+            );
 
             setState(S2States.AVAILABLE);
         } catch (e) {
@@ -631,37 +631,33 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     };
 
     const changeInstallLocation = async () => {
+        const priorState = phase.current;
+        if (task || (!isIdleState(priorState) && priorState !== S2States.ERROR)) return;
+        setState(S2States.CHOOSING);
         try {
-            // Get the current profile location to use as default directory
-            let defaultPath: string | undefined;
-            try {
-                defaultPath = await invoke("get_profile_location", {
-                    profile
-                }) as string;
-            } catch {
-                // No default
-            }
-
+            // A disconnected drive must not be required to open its replacement picker.
             const selected = await open({
                 directory: true,
                 multiple: false,
                 title: i18n.t("choose_install_location", { ns: "launch" }),
-                defaultPath: defaultPath || undefined
             });
 
-            if (selected && typeof selected === "string") {
-                // Save per-profile location
-                await invoke("set_profile_location", {
-                    profile,
-                    path: selected
-                });
-                setDownloadLocation(selected);
-
-                const path = await invoke<string>("get_install_path", { appName: "Savage 2", profile });
-                setInstallPath(path);
-                await refresh();
+            if (!selected || typeof selected !== "string") {
+                setState(priorState);
+                return;
             }
+            const path = await invoke<string>("resolve_install_folder", { profile, path: selected });
+            await invoke("set_profile_location", { profile, path });
+            setDownloadLocation(path);
+            setInstallPath(path);
+            setInstalledVersion(null);
+            setVerificationWarning(false);
+            lastNotifiedVersion.current = null;
+            // Re-detect this folder even if remote version discovery fails.
+            detectOnResume.current = true;
+            setState(S2States.CHECKING);
         } catch (e) {
+            setState(priorState);
             showErrorDialog(e as string);
             console.error(e);
         }

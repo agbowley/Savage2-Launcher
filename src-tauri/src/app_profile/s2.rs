@@ -19,7 +19,7 @@ const LAUNCHER_AUTOEXEC: &str = "set upd_checkForUpdates false\n";
 #[cfg(target_os = "windows")]
 fn run_elevated_and_wait(
     exe_path: &str, args: &str,
-    beta_progress: Option<(&tauri::AppHandle, Option<&silent_setup::Mapping>)>,
+    mut beta_progress: Option<(&tauri::AppHandle, silent_setup::Monitor<'_>)>,
 ) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -73,7 +73,9 @@ fn run_elevated_and_wait(
     } else {
         let launcher = std::env::current_exe().map_err(|e| e.to_string())?;
         let path = launcher.to_str().ok_or("Invalid launcher path")?;
-        (to_wide(path), to_wide(&format!("--hidden-install \"{}\" \"{}\"", exe_path, args)))
+        // Escape embedded quotes for the wrapper's single argument.
+        let escaped = args.replace('"', r#"\""#);
+        (to_wide(path), to_wide(&format!(r#"--hidden-install "{exe_path}" "{escaped}""#)))
     };
 
     unsafe {
@@ -103,6 +105,12 @@ fn run_elevated_and_wait(
         }
         {
             let mut exit_code: u32 = 0;
+            if let Some((app, _)) = &beta_progress {
+                let _ = app.emit_all("progress_info", serde_json::json!({
+                    "state": "setup", "setupStep": "running", "current": 0,
+                    "total": 0, "canCancel": false,
+                }));
+            }
             let mut previous = None;
             let mut local = false;
             let wait = if beta_progress.is_some() { 125 } else { INFINITE };
@@ -110,8 +118,8 @@ fn run_elevated_and_wait(
                 match WaitForSingleObject(sei.hProcess, wait) {
                     0 => break GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0,
                     258 => {
-                        if let Some((app, Some(mapping))) = beta_progress {
-                            if let Some(update) = mapping.read() {
+                        if let Some((app, monitor)) = &mut beta_progress {
+                            if let Some(update) = monitor.poll(std::time::Instant::now()) {
                                 if previous.as_ref() == Some(&update) { continue; }
                                 if local && matches!(update.state, "downloading" | "pending") { continue; }
                                 local |= update.state == "installing";
@@ -201,7 +209,7 @@ impl S2AppProfile {
                 dir.join(exec_name)
             };
 
-            if exec_path.exists() {
+            if exec_path.is_file() {
                 return Ok(exec_path);
             }
         }
@@ -224,52 +232,18 @@ impl S2AppProfile {
                 }
             }
         }
-        if self.beta && !beta::managed_install(&self.root_folder) {
-            let nested = self.root_folder.join("Savage 2 - A Tortured Soul");
-            if beta::managed_install(&nested) { return nested; }
+        if !(self.beta && beta::managed_install(&self.root_folder))
+            && crate::destination::local_manifest(&self.root_folder).is_none() {
+            let nested = self.root_folder.join(crate::destination::NESTED);
+            if (self.beta && beta::managed_install(&nested)) || crate::destination::local_manifest(&nested).is_some() {
+                return nested;
+            }
         }
         self.get_folder()
     }
 
     fn get_exec(&self) -> Result<PathBuf, String> {
         self.find_exec()
-    }
-
-    /// Get the path to the game's console.log file.
-    /// Windows: Documents/Savage 2 - A Tortured Soul CE/game/console.log
-    /// Linux: ~/.savage2/game/console.log
-    fn get_console_log_path() -> Result<PathBuf, String> {
-        match std::env::consts::OS {
-            "windows" => {
-                let docs = directories::UserDirs::new()
-                    .and_then(|u| u.document_dir().map(|d| d.to_path_buf()))
-                    .ok_or("Failed to find Documents directory")?;
-                Ok(docs.join("Savage 2 - A Tortured Soul CE").join("game").join("console.log"))
-            }
-            "linux" => {
-                let home = directories::BaseDirs::new()
-                    .ok_or("Failed to find home directory")?;
-                Ok(home.home_dir().join(".savage2").join("game").join("console.log"))
-            }
-            "macos" => {
-                let home = directories::BaseDirs::new()
-                    .ok_or("Failed to find home directory")?;
-                Ok(home.home_dir().join(".savage2").join("game").join("console.log"))
-            }
-            _ => Err("Unsupported platform".into()),
-        }
-    }
-
-    /// Parse a version string (e.g. "2.2.2.0") from text content.
-    /// Looks for the bracketed version pattern: [2.2.2.0]
-    fn parse_version_from_console_log(content: &str) -> Option<String> {
-        let re = Regex::new(r"\[(\d+\.\d+\.\d+\.\d+)\]").ok()?;
-        for line in content.lines().take(20) {
-            if let Some(caps) = re.captures(line) {
-                return Some(caps[1].to_string());
-            }
-        }
-        None
     }
 
     /// Read the FileVersion from the PE version resource of an executable (Windows only).
@@ -401,16 +375,6 @@ impl S2AppProfile {
         best
     }
 
-    /// Try to read the version from an existing console.log without launching the game.
-    fn read_version_from_console_log() -> Option<String> {
-        let console_log_path = Self::get_console_log_path().ok()?;
-        if !console_log_path.exists() {
-            return None;
-        }
-        let content = fs::read_to_string(&console_log_path).ok()?;
-        Self::parse_version_from_console_log(&content)
-    }
-
     /// The pinned, verified NSIS executable
     /// runs silently. It may report status but does not decide update success.
     async fn run_nsis_installer(
@@ -431,7 +395,8 @@ impl S2AppProfile {
             let app = app.clone();
             let cancel = cancel.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let install_destination = install_dir.to_str().ok_or("Invalid install directory path")?;
+                let install_destination = install_dir.to_str().ok_or("Invalid install directory path")?
+                    .trim_end_matches(['/', '\\']);
                 // IPC failure must not turn a successful install into a failure.
                 let mapping = if expected.is_some() { silent_setup::Mapping::create().ok() } else { None };
                 let args = silent_setup::arguments(install_destination, mapping.as_ref());
@@ -441,7 +406,7 @@ impl S2AppProfile {
                     "current": 0, "total": 0, "canCancel": false,
                 }));
                 if cancel.is_cancelled() { return Err("CANCELLED".into()); }
-                let progress = expected.as_ref().map(|_| (&app, mapping.as_ref()));
+                let progress = expected.as_ref().map(|_| (&app, silent_setup::Monitor::new(&install_dir, mapping.as_ref())));
                 run_elevated_and_wait(&installer, &args, progress)?;
 
                 if let Some(expected) = expected {
@@ -556,16 +521,9 @@ impl S2AppProfile {
             }
         }
 
-        // Verify the game was actually installed by looking for the executable.
-        let exec = Self::exec_name()?;
-        let game_folder = self.get_folder();
-        let exec_path = game_folder.join(exec);
-        if !exec_path.exists() {
-            return Err(
-                "The installer finished but the game executable was not found.\n\
-                The install may have been cancelled or installed to a different location."
-                    .to_string(),
-            );
+        if !self.find_exec()?.is_file() {
+            return Err(format!("Legacy setup did not install the game in {}. Choose that same folder in the installer.",
+                self.root_folder.display()));
         }
 
         Ok(())
@@ -627,6 +585,27 @@ impl S2AppProfile {
             if cancel.is_cancelled() { return Err("CANCELLED".into()); }
         }
         Ok(())
+    }
+
+    /// Stage beside the live file so replacement never needs a cross-drive copy.
+    fn stage_patch(target: &Path) -> Result<tempfile::TempPath, String> {
+        let parent = target.parent().ok_or("Missing patch destination folder")?;
+        fs::create_dir_all(parent)
+            .and_then(|_| tempfile::NamedTempFile::new_in(parent))
+            .map(|file| file.into_temp_path())
+            .map_err(|e| enrich_io_error(&format!("Cannot stage update in {}.", parent.display()), &e))
+    }
+
+    fn commit_patch(staged: tempfile::TempPath, target: &Path) -> Result<(), String> {
+        staged.persist(target)
+            .map_err(|e| enrich_io_error(&format!("Failed to replace {}.", target.display()), &e.error))
+    }
+
+    fn save_inventory(folder: &Path, text: &str) -> Result<(), String> {
+        let path = inventory::file(folder, "manifest.json")?;
+        let staged = Self::stage_patch(&path)?;
+        fs::write(&staged, text).map_err(|e| format!("Cannot save inventory in {}: {e}", folder.display()))?;
+        Self::commit_patch(staged, &path)
     }
 
     /// Download a single file via streaming with cumulative progress reporting.
@@ -698,20 +677,6 @@ impl S2AppProfile {
         result
     }
 
-    /// Remove empty directories recursively (bottom-up).
-    fn remove_empty_dirs(dir: &Path) {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    Self::remove_empty_dirs(&path);
-                    // Try to remove — will only succeed if empty
-                    let _ = fs::remove_dir(&path);
-                }
-            }
-        }
-    }
-
     /// Recursively set executable permissions on game binaries and scripts (Unix only).
     #[cfg(unix)]
     fn set_executable_recursive(dir: &Path) {
@@ -722,6 +687,7 @@ impl S2AppProfile {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.is_symlink() { continue; }
             if path.is_dir() {
                 Self::set_executable_recursive(&path);
                 continue;
@@ -746,25 +712,17 @@ impl S2AppProfile {
     /// to a local `manifest.json` in the game folder.  Returns `None` only if
     /// both sources are unavailable or unparseable.
     async fn fetch_or_load_manifest(manifest_url: &str, game_folder: &Path) -> Option<Manifest> {
-        // Try remote first
-        let client = reqwest::Client::new();
+        // A newer release may own different files. Prefer the installed inventory.
+        if let Some(manifest) = crate::destination::local_manifest(game_folder) {
+            return Some(manifest);
+        }
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
         if let Ok(resp) = client.get(manifest_url).send().await {
             if resp.status().is_success() {
                 if let Ok(text) = resp.text().await {
                     if let Ok(manifest) = serde_json::from_str::<Manifest>(&text) {
                         return Some(manifest);
                     }
-                }
-            }
-        }
-
-        // Fall back to local manifest.json (saved by patch_update)
-        let local_path = game_folder.join("manifest.json");
-        if local_path.exists() {
-            if let Ok(text) = std::fs::read_to_string(&local_path) {
-                if let Ok(manifest) = serde_json::from_str::<Manifest>(&text) {
-                    eprintln!("[manifest] Using local manifest.json as fallback.");
-                    return Some(manifest);
                 }
             }
         }
@@ -788,43 +746,6 @@ impl AppProfile for S2AppProfile {
             Some(beta::installer_hash(zip_url, cancel_token).await?)
         } else { None };
 
-        // Clean up old game files while preserving user mods.
-        // Try to use a local manifest to only remove tracked files.
-        // Falls back to remove_dir_all only if no manifest is available.
-        let game_folder = self.get_folder();
-        if !self.beta && game_folder.exists() {
-            let local_manifest_path = game_folder.join("manifest.json");
-            if local_manifest_path.exists() {
-                if let Ok(text) = std::fs::read_to_string(&local_manifest_path) {
-                    if let Ok(manifest) = serde_json::from_str::<Manifest>(&text) {
-                        // Remove only manifest-tracked files
-                        for (rel_path, _) in &manifest.files {
-                            let full_path = game_folder.join(rel_path);
-                            if full_path.exists() {
-                                let _ = std::fs::remove_file(&full_path);
-                            }
-                        }
-                        let _ = std::fs::remove_file(&local_manifest_path);
-                        Self::remove_empty_dirs(&game_folder);
-                    } else {
-                        // Manifest corrupt — fall back to full removal
-                        std::fs::remove_dir_all(&game_folder)
-                            .map_err(|e| format!("Failed to remove old game files.\n{:?}", e))?;
-                    }
-                } else {
-                    std::fs::remove_dir_all(&game_folder)
-                        .map_err(|e| format!("Failed to remove old game files.\n{:?}", e))?;
-                }
-            } else {
-                // No manifest present — install on top of existing files to
-                // preserve user mods and other non-tracked content.
-            }
-        }
-
-        // Ensure the game folder exists
-        std::fs::create_dir_all(&game_folder)
-            .map_err(|e| enrich_io_error("Failed to create game directory.", &e))?;
-
         let is_exe_installer = zip_url.ends_with(".exe");
         // The CE installer (Savage2CEInstall.exe) is NSIS and supports silent
         // install.  The legacy installer is a different format that requires
@@ -838,12 +759,11 @@ impl AppProfile for S2AppProfile {
             std::fs::create_dir_all(&self.temp_folder)
                 .map_err(|e| format!("Failed to create temp directory.\n{:?}", e))?;
 
-            // Derive the filename from the URL so the temp name matches
-            let installer_filename = zip_url
-                .rsplit('/')
-                .next()
-                .unwrap_or("installer.exe");
-            let installer_path = &self.temp_folder.join(installer_filename);
+            let installer_filename = if is_legacy_installer { "legacy-setup.exe" } else { "Savage2CEInstall.exe" };
+            // Keep elevated payloads in launcher-owned storage, isolated per attempt.
+            let staging = tempfile::tempdir_in(&self.temp_folder)
+                .map_err(|e| format!("Cannot stage setup in {}: {e}", self.temp_folder.display()))?;
+            let installer_path = &staging.path().join(installer_filename);
             download(Some(app), &zip_url, &installer_path, Some(cancel_token)).await?;
             if installer_hash.is_some() {
                 let _ = app.emit_all("progress_info", ProgressPayload {
@@ -912,6 +832,9 @@ impl AppProfile for S2AppProfile {
             // Ensure runtime dependencies (DirectX, VC++, .NET) are installed.
             // The NSIS installer may have handled these itself, but install()
             // checks before installing so this is safe to call unconditionally.
+            if !self.find_exec()?.is_file() {
+                return Err(format!("Setup finished without installing the game in {}. Check the drive and retry.", self.root_folder.display()));
+            }
             self.install().await?;
         } else {
             // === Zip/Tar.gz Flow (Linux/macOS) ===
@@ -924,7 +847,9 @@ impl AppProfile for S2AppProfile {
                 "zip"
             };
             let archive_name = format!("update.{}", archive_ext);
-            let zip_path = &self.temp_folder.join(archive_name);
+            let staging = tempfile::tempdir_in(&folder)
+                .map_err(|e| format!("Cannot stage archive in {}: {e}", folder.display()))?;
+            let zip_path = &staging.path().join(archive_name);
             download(Some(app), &zip_url, &zip_path, Some(cancel_token)).await?;
             if installer_hash.is_some() {
                 let _ = app.emit_all("progress_info", ProgressPayload {
@@ -938,7 +863,7 @@ impl AppProfile for S2AppProfile {
                 if PUB_KEY.is_empty() {
                     eprintln!("[download_and_install] Signature URL provided but PUB_KEY is empty — skipping verification.");
                 } else {
-                    let sig_path = &self.temp_folder.join("update.sig");
+                    let sig_path = &staging.path().join("update.sig");
                     download(Some(app), &sig_url, &sig_path, Some(cancel_token)).await?;
                     let _ = app.emit_all("progress_info", ProgressPayload {
                         state: "verifying".into(), current: 0, total: 0,
@@ -974,6 +899,9 @@ impl AppProfile for S2AppProfile {
 
             let _ = remove_file(&zip_path);
 
+            if !self.find_exec()?.is_file() {
+                return Err(format!("Setup finished without installing the game in {}. Check the drive and retry.", self.root_folder.display()));
+            }
             self.install().await?;
         }
 
@@ -995,6 +923,7 @@ impl AppProfile for S2AppProfile {
             return Err("Game is not installed. Use a full install instead.".into());
         }
 
+        if game_folder != self.root_folder { crate::check_install_folder(&game_folder)?; }
         if self.beta {
             beta::snapshot(&manifest_url)?;
             if beta::managed_install(&game_folder) && beta::executable(&game_folder).is_file() {
@@ -1057,7 +986,7 @@ impl AppProfile for S2AppProfile {
         let mut total_download_size: u64 = 0;
 
         for (rel_path, manifest_entry) in &manifest.files {
-            let full_path = game_folder.join(rel_path);
+            let full_path = inventory::file(&game_folder, rel_path)?;
             let needs_download = if full_path.exists() {
                 let local_hash = Self::sha256_file(&full_path)?;
                 local_hash != manifest_entry.sha256
@@ -1066,16 +995,13 @@ impl AppProfile for S2AppProfile {
             };
             if needs_download {
                 to_download.push((rel_path.clone(), manifest_entry.size));
-                total_download_size += manifest_entry.size;
+                total_download_size = total_download_size.checked_add(manifest_entry.size).ok_or("Invalid download size")?;
             }
         }
 
         // If nothing needs downloading, we're already up to date
         if to_download.is_empty() {
-            if pinned {
-                std::fs::write(game_folder.join("manifest.json"), &manifest_text)
-                    .map_err(|e| format!("Failed to save verified manifest: {}", e))?;
-            }
+            Self::save_inventory(&game_folder, &manifest_text)?;
             return Ok(PatchResult::default());
         }
 
@@ -1089,10 +1015,6 @@ impl AppProfile for S2AppProfile {
 
         let mut downloaded: u64 = 0;
 
-        // Ensure temp folder exists
-        std::fs::create_dir_all(&self.temp_folder)
-            .map_err(|e| format!("Failed to create temp directory.\n{:?}", e))?;
-
         let mut repaired: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
 
@@ -1102,19 +1024,10 @@ impl AppProfile for S2AppProfile {
             }
 
             let file_url = format!("{}{}", base_url, rel_path.replace('\\', "/"));
-            let target_path = game_folder.join(rel_path);
-
-            // Create parent directories
-            if let Some(parent) = target_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| enrich_io_error(
-                        &format!("Failed to create directory `{}`.", parent.display()),
-                        &e
-                    ))?;
-            }
-
-            // Download to a temp file first, then move into place
-            let temp_file = self.temp_folder.join(format!("patch_{}", rel_path.replace(['/', '\\'], "_")));
+            let target_path = inventory::file(&game_folder, rel_path)?;
+            let temp_file = Self::stage_patch(&target_path)?;
+            #[cfg(windows)]
+            if let Some(parent) = target_path.parent() { check_space(parent, *file_size)?; }
 
             // Download with streaming progress — skip gracefully if the file
             // is listed in the manifest but missing/inaccessible on the server.
@@ -1160,22 +1073,8 @@ impl AppProfile for S2AppProfile {
                 continue;
             }
 
-            // Move the verified file into place
-            // Remove existing file first (in case it's read-only, etc.)
-            if target_path.exists() {
-                let _ = std::fs::remove_file(&target_path);
-            }
-            std::fs::rename(&temp_file, &target_path)
-                .or_else(|_| {
-                    // rename can fail across filesystems — fall back to copy + delete
-                    std::fs::copy(&temp_file, &target_path)
-                        .map_err(|e| enrich_io_error(
-                            &format!("Failed to copy `{}` into place.", rel_path),
-                            &e
-                        ))?;
-                    let _ = std::fs::remove_file(&temp_file);
-                    Ok::<(), String>(())
-                })?;
+            if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
+            Self::commit_patch(temp_file, &target_path)?;
 
             repaired.push(rel_path.clone());
             downloaded += file_size;
@@ -1189,11 +1088,8 @@ impl AppProfile for S2AppProfile {
             );
         }
 
-        // Save the manifest locally so uninstall can use it as a fallback
-        let manifest_path = game_folder.join("manifest.json");
-        let saved = std::fs::write(&manifest_path, &manifest_text);
-        if pinned {
-            saved.map_err(|e| format!("Failed to save verified manifest: {}", e))?;
+        if skipped.is_empty() {
+            Self::save_inventory(&game_folder, &manifest_text)?;
         }
 
         // Ensure game binaries have executable permissions after patching (Unix only)
@@ -1258,7 +1154,7 @@ impl AppProfile for S2AppProfile {
         // Quick check: only look for missing files (no hashing).
         // This keeps the play-button response near-instant.
         for (rel_path, _) in &manifest.files {
-            let full_path = game_folder.join(rel_path);
+            let full_path = inventory::file(&game_folder, rel_path)?;
             if !full_path.exists() {
                 return Ok(true); // file missing — needs repair
             }
@@ -1324,7 +1220,8 @@ impl AppProfile for S2AppProfile {
     async fn install(&self) -> Result<(), String> {
         self.log_message("Starting runtime dependency installation...");
 
-        let install_folder = self.get_folder();
+        let install_folder = self.find_game_folder();
+        fs::create_dir_all(&self.temp_folder).map_err(|e| format!("Cannot prepare runtime folder: {e}"))?;
         self.log_message(&format!("Install folder: {}", install_folder.display()));
 
         #[cfg(target_os = "windows")]
@@ -1345,9 +1242,10 @@ impl AppProfile for S2AppProfile {
                     self.log_message("Installing DirectX (directx_Jun2010_redist.exe)...");
                     // The redistributable is a self-extracting cab archive.
                     // Extract to temp, then run DXSETUP.exe /silent from the extracted folder.
-                    let dx_temp = self.temp_folder.join("directx_redist");
-                    let _ = std::fs::create_dir_all(&dx_temp);
-                    let extract_args = format!("/Q /C /T:{}", dx_temp.display());
+                    let dx_stage = tempfile::tempdir_in(&self.temp_folder)
+                        .map_err(|e| format!("Cannot stage DirectX: {e}"))?;
+                    let dx_temp = dx_stage.path();
+                    let extract_args = format!(r#"/Q /C /T:"{}""#, dx_temp.display());
                     match self.run_installer_with_elevation(&dx_redist_packed, &extract_args).await {
                         Ok(_) => {
                             let extracted_setup = dx_temp.join("DXSETUP.exe");
@@ -1359,7 +1257,6 @@ impl AppProfile for S2AppProfile {
                             } else {
                                 self.log_message("DXSETUP.exe not found after extraction. DirectX may not have been installed.");
                             }
-                            let _ = std::fs::remove_dir_all(&dx_temp);
                         }
                         Err(e) => self.log_message(&format!("DirectX extraction failed: {}", e)),
                     }
@@ -1428,16 +1325,16 @@ impl AppProfile for S2AppProfile {
                 if dxsetup_extracted.exists() {
                     let _ = self.run_installer_with_elevation(&dxsetup_extracted, "/silent").await;
                 } else if dx_redist_packed.exists() {
-                    let dx_temp = self.temp_folder.join("directx_redist_retry");
-                    let _ = std::fs::create_dir_all(&dx_temp);
-                    let extract_args = format!("/Q /C /T:{}", dx_temp.display());
+                    let dx_stage = tempfile::tempdir_in(&self.temp_folder)
+                        .map_err(|e| format!("Cannot stage DirectX: {e}"))?;
+                    let dx_temp = dx_stage.path();
+                    let extract_args = format!(r#"/Q /C /T:"{}""#, dx_temp.display());
                     if self.run_installer_with_elevation(&dx_redist_packed, &extract_args).await.is_ok() {
                         let extracted_setup = dx_temp.join("DXSETUP.exe");
                         if extracted_setup.exists() {
                             let _ = self.run_installer_with_elevation(&extracted_setup, "/silent").await;
                         }
                     }
-                    let _ = std::fs::remove_dir_all(&dx_temp);
                 }
 
                 if self.is_directx_installed() {
@@ -1502,59 +1399,16 @@ impl AppProfile for S2AppProfile {
             return Err("Game is not installed.".into());
         }
 
+        if game_folder != self.root_folder { crate::check_install_folder(&game_folder)?; }
         if self.beta && game_folder.join(".s2-update/pending.json").exists() {
             return Err("Recover the interrupted beta update before uninstalling.".into());
         }
-        // Try to get the manifest: remote first, then local fallback.
-        // If neither is available, fall back to removing the entire game folder.
-        let manifest = Self::fetch_or_load_manifest(manifest_url, &game_folder).await;
-
-        match manifest {
-            Some(manifest) => {
-                // Delete only files listed in the manifest (preserves mods)
-                for (rel_path, _) in &manifest.files {
-                    let full_path = game_folder.join(rel_path);
-                    if full_path.exists() {
-                        let _ = std::fs::remove_file(&full_path);
-                    }
-                }
-
-                // Also remove the manifest file itself if present
-                let manifest_path = game_folder.join("manifest.json");
-                if manifest_path.exists() {
-                    let _ = std::fs::remove_file(&manifest_path);
-                }
-
-                // Remove autoexec.cfg only if it still contains exactly
-                // what the launcher wrote (i.e. the user hasn't modified it).
-                let autoexec_path = game_folder.join("game").join("autoexec.cfg");
-                if autoexec_path.exists() {
-                    if let Ok(contents) = std::fs::read_to_string(&autoexec_path) {
-                        if contents == LAUNCHER_AUTOEXEC {
-                            let _ = std::fs::remove_file(&autoexec_path);
-                        }
-                    }
-                }
-
-                if self.beta {
-                    let _ = std::fs::remove_file(game_folder.join(".s2-update/installed.json"));
-                }
-                // Clean up empty directories left behind
-                Self::remove_empty_dirs(&game_folder);
-
-                // Remove the game folder itself if it's now empty
-                let _ = std::fs::remove_dir(&game_folder);
-            }
-            None if self.beta => {
-                return Err("No beta file inventory is available. Repair before uninstalling to preserve mods.".into());
-            }
-            None => {
-                // No manifest available — remove the entire game folder as a last resort
-                eprintln!("[uninstall] Could not fetch or load manifest. Removing entire game folder.");
-                std::fs::remove_dir_all(&game_folder)
-                    .map_err(|e| format!("Failed to remove game folder.\n{:?}", e))?;
-            }
+        if !self.exists() {
+            return Err("No Savage 2 installation found in this folder.".into());
         }
+        let manifest = Self::fetch_or_load_manifest(manifest_url, &game_folder).await
+            .ok_or("No game file inventory is available. Repair before uninstalling to preserve other files.")?;
+        inventory::remove(&game_folder, &manifest, self.beta, LAUNCHER_AUTOEXEC)?;
 
         // Remove the root/profile folder if empty
         let _ = std::fs::remove_dir(&self.root_folder);
@@ -1567,16 +1421,19 @@ impl AppProfile for S2AppProfile {
         // manifest.json is present (meaning a previous install/patch completed).
         // This way, deleting the exe triggers a repair rather than a full reinstall.
         if let Ok(exec_path) = self.get_exec() {
-            if exec_path.exists() {
+            if exec_path.is_file() {
                 return true;
             }
         }
         let root = self.find_game_folder();
-        root.join("manifest.json").exists() || (self.beta && beta::managed_install(&root))
+        crate::destination::local_manifest(&root).is_some() || (self.beta && beta::managed_install(&root))
     }
 
     fn launch(&self, profile: String, on_exit: Box<dyn FnOnce() + Send>, options: crate::app_profile::LaunchOptions) -> Result<(), String> {
         let game_path = self.get_exec()?;
+        if !game_path.is_file() {
+            return Err(format!("Cannot find {}. Reconnect the drive or verify the installation.", game_path.display()));
+        }
         let game_folder = self.find_game_folder();
 
         if self.beta && game_folder.join(".s2-update/pending.json").exists() {
@@ -1588,10 +1445,11 @@ impl AppProfile for S2AppProfile {
         if self.beta && !shared && game_folder.join(".s2-update/installed.json").exists() {
             return Err("Beta update data is missing or invalid. Verify the installation before playing.".into());
         }
+        let autoexec_path = inventory::file(&game_folder, "game/autoexec.cfg")?;
         let autoexec_dir = game_folder.join("game");
         std::fs::create_dir_all(&autoexec_dir)
             .map_err(|e| format!("Failed to create game/ directory: {}", e))?;
-        let autoexec_path = autoexec_dir.join("autoexec.cfg");
+
 
         let baseline = if self.beta {
             match std::fs::read_to_string(&autoexec_path) {
@@ -1839,16 +1697,10 @@ impl AppProfile for S2AppProfile {
         }
         self.log_message("Binary scan did not find a version.");
 
-        // === Strategy 3: Existing console.log ===
-        // Check if a previous game session left a console.log with version info.
-        // Does NOT launch the game.
-        self.log_message("Trying existing console.log...");
-        if let Some(version) = Self::read_version_from_console_log() {
-            self.log_message(&format!("Detected version from console.log: {}", version));
-            return Ok(Some(version));
+        // A shared console log may describe a different drive or edition.
+        if let Some(manifest) = crate::destination::local_manifest(&self.find_game_folder()) {
+            return Ok(Some(manifest.version));
         }
-        self.log_message("No version found in console.log.");
-
         self.log_message("Could not detect installed version by any method.");
         Ok(None)
     }
@@ -1856,6 +1708,46 @@ impl AppProfile for S2AppProfile {
 #[cfg(test)]
 mod beta_recovery_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_patch_preserves_original_and_retry_replaces_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Game Ã©/resources0.s2z");
+        let stage = || {
+            let staged = S2AppProfile::stage_patch(&target).unwrap();
+            assert_eq!(staged.parent(), target.parent());
+            fs::write(&staged, b"replacement").unwrap();
+            staged
+        };
+        let cancelled = stage();
+        fs::write(&target, b"original").unwrap();
+        drop(cancelled);
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
+        assert!(S2AppProfile::commit_patch(stage(), &target).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        S2AppProfile::commit_patch(stage(), &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn unrelated_manifest_does_not_mark_a_folder_as_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let profile = S2AppProfile { beta: false, root_folder: root.into(), temp_folder: root.join("temp") };
+        fs::write(root.join("manifest.json"), r#"{"version":"42","files":{}}"#).unwrap();
+        assert!(!profile.exists());
+        let nested = root.join(crate::destination::NESTED);
+        fs::create_dir(&nested).unwrap();
+        S2AppProfile::save_inventory(&nested,
+            r#"{"version":"42","files":{"savage2.exe":{"sha256":"abc","size":8}}}"#).unwrap();
+        assert!(profile.exists());
+        assert_eq!(profile.find_game_folder(), nested);
+        assert_eq!(profile.detect_installed_version().unwrap().as_deref(), Some("42"));
+    }
 
     #[test]
     fn interrupted_nested_install_routes_to_repair_even_without_game_binary() {

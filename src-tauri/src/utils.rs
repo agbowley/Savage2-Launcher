@@ -61,15 +61,25 @@ pub fn enrich_io_error(base_msg: &str, err: &std::io::Error) -> String {
     format!("{}\n{}", base_msg, friendly_io_error(err))
 }
 
-pub fn clear_folder(path: &Path) -> Result<(), String> {
-    std::fs::remove_dir_all(path).ok();
-    std::fs::create_dir_all(path).map_err(|e| {
-        enrich_io_error(
-            &format!("Failed to re-create folder `{}`.", path.to_string_lossy()),
-            &e
-        )
-    })?;
-
+// Query the volume holding this file, which may differ from the game or
+// launcher volume. The subsequent writes remain authoritative if space changes.
+#[cfg(windows)]
+pub fn check_space(folder: &Path, required: u64) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    if required == 0 { return Ok(()); }
+    let path: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if ok != 0 && available < required {
+        return Err(format!("Not enough space in {}. This file needs {} MiB, but only {} MiB is available.",
+            folder.display(), required.div_ceil(1 << 20), available >> 20));
+    }
     Ok(())
 }
 
@@ -127,6 +137,8 @@ pub async fn download(
     }
     let total = download.content_length().unwrap_or(0);
     report(0, total);
+    #[cfg(windows)]
+    if let Some(parent) = output_path.parent() { check_space(parent, total)?; }
 
     let mut file = File::create(output_path).map_err(|e| {
         enrich_io_error(&format!("Failed to create file `{}`.", output_path.display()), &e)
@@ -136,7 +148,7 @@ pub async fn download(
         let mut last_report = std::time::Instant::now();
         let mut stream = download.bytes_stream();
         while let Some(chunk) = download_read(cancel_token, async { stream.next().await.transpose() }).await? {
-            file.write_all(&chunk).map_err(|e| format!("Error while writing to file. {e}"))?;
+            file.write_all(&chunk).map_err(|e| format!("Cannot write {}. Check the drive and free space. {e}", output_path.display()))?;
             current += chunk.len() as u64;
             if last_report.elapsed() >= std::time::Duration::from_millis(150) {
                 report(current, total);
@@ -158,7 +170,8 @@ pub async fn download(
 }
 
 pub fn extract(from: &Path, to: &Path) -> Result<(), String> {
-    clear_folder(to)?;
+    // The install directory may already contain mods, settings and the archive.
+    std::fs::create_dir_all(to).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
 
     let from_str = from.to_string_lossy().to_lowercase();
 
@@ -188,6 +201,7 @@ pub fn extract(from: &Path, to: &Path) -> Result<(), String> {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
+                if path.is_symlink() { continue; }
                 if path.is_dir() {
                     set_executable_recursive(&path);
                     continue;
@@ -218,6 +232,36 @@ pub fn extract(from: &Path, to: &Path) -> Result<(), String> {
 mod download_tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    #[cfg(windows)]
+    fn checks_space_on_the_staging_volume_without_filling_it() {
+        let dir = tempfile::tempdir().unwrap();
+        check_space(dir.path(), 1).unwrap();
+        let msg = check_space(dir.path(), u64::MAX).unwrap_err();
+        assert!(msg.contains(dir.path().to_str().unwrap()));
+    }
+
+    #[test]
+    fn extracting_from_the_destination_keeps_existing_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Games é");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("my mod"), b"mine").unwrap();
+        let archive = root.join("update.tar.gz");
+        let out = flate2::write::GzEncoder::new(File::create(&archive).unwrap(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(out);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, "game/file", &b"game"[..]).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        extract(&archive, &root).unwrap();
+        assert_eq!(std::fs::read(root.join("game/file")).unwrap(), b"game");
+        assert_eq!(std::fs::read(root.join("my mod")).unwrap(), b"mine");
+        assert!(archive.exists());
+    }
 
     #[test]
     fn delayed_http_download_can_cancel_before_next_chunk_and_retry() {

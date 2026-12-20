@@ -18,24 +18,18 @@ import { createAndShowDialog } from ".";
 import type { UnknownModFile } from "@app/types/mods";
 import { ButtonColor } from "@app/components/Button";
 
-export async function showInstallFolderDialog() {
-    if (!await invoke("is_initialized")) {
-        const dialogOutput = await createAndShowDialog(InstallFolderDialog);
+export async function showInstallFolderDialog(profile: string) {
+    const path = await invoke<string>("get_profile_location", { profile });
+    // Older launchers could mark global setup complete without saving the
+    // chosen profile. Never silently send that first install to the default.
+    if (await invoke("has_profile_location", { profile }) ||
+        await invoke("exists", { appName: "Savage 2", profile })) return path;
 
-        if (dialogOutput === "cancel") {
-            return false;
-        } else {
-            try {
-                await invoke("set_download_location", {
-                    path: dialogOutput
-                });
-            } catch {
-                return false;
-            }
-        }
-    }
+    const selected = await createAndShowDialog(InstallFolderDialog, { path, profile });
+    if (!selected || selected === "cancel") return null;
 
-    return true;
+    await invoke("set_profile_location", { profile, path: selected });
+    return selected;
 }
 
 export async function showErrorDialog(error: unknown) {

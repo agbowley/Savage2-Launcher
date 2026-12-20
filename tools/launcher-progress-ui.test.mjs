@@ -53,7 +53,7 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
                     case "get_beta_snapshot": return f.installed === "2.2.6.20" ? "100-1" : "101-1";
                     case "fetch_remote_version": return "1.2.4";
                     case "get_install_path": case "get_download_location": case "get_profile_location": return "/fixture";
-                    case "exists": case "is_initialized": return true;
+                    case "exists": case "has_profile_location": return true;
                     case "cancel_task": {
                         f.cancels++;
                         f.finishGame(false);
@@ -149,10 +149,21 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
         await page.locator('a[href="/queue"]').first().press("Enter");
         // Legacy silent setup may not publish any event after the waiting state.
         await game("setup",0,0,false);
-        await wait("Waiting for setup progress");
+        await wait("Starting setup…");
         assert.equal(await page.getByText("Installing",{exact:true}).count(),0);
         assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
-        await wait("Still waiting for setup to report progress…",8000);
+        await wait("Check for a Windows approval prompt",8000);
+        const setup = (setupStep,current=0) => emit("progress_info",{state:"setup",current,total:0,canCancel:false,setupStep});
+        await setup("running");
+        await wait("Setup is running…");
+        await wait("Setup running · progress unavailable",8000);
+        await setup("staged",3145728);
+        await wait("3.00 MB staged");
+        await setup("staged",4194304);
+        await wait("4.00 MB staged · waiting",8000);
+        assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
+        await setup("running");
+        await wait("Setup is running…");
         // A bridge-aware setup turns Downloading into Installing only on a real phase.
         await game("downloading",3072,4096,false);
         await wait("3 KB / 4 KB");

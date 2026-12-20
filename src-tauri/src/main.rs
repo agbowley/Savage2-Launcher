@@ -4,6 +4,7 @@
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod utils;
+mod destination;
 mod app_profile;
 mod mods;
 mod replays;
@@ -16,7 +17,7 @@ use app_profile::s2::S2AppProfile;
 use directories::BaseDirs;
 use rust_i18n::t;
 use std::collections::HashMap;
-use std::fs::{self, remove_file, File};
+use std::fs::{self, File};
 use std::path::PathBuf;
 use std::sync::{Mutex, RwLock, atomic::{AtomicBool, Ordering}};
 
@@ -36,7 +37,7 @@ unsafe impl Send for GameProcess {}
 /// If a profile key is present, that profile's game is currently running.
 pub static GAME_PROCESSES: Mutex<Option<HashMap<String, GameProcess>>> = Mutex::new(None);
 use tauri::{AppHandle, Manager, CustomMenuItem, SystemTray, SystemTrayMenu, SystemTrayMenuItem, SystemTraySubmenu, SystemTrayEvent};
-use utils::{clear_folder, CancelToken};
+use utils::CancelToken;
 use window_shadows::set_shadow;
 
 // ── WebView2 crash watchdog ────────────────────────────────────────
@@ -135,7 +136,7 @@ fn webview_healthy() {
 #[tauri::command]
 fn webview_healthy() {}
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub download_location: String,
     pub initialized: bool,
@@ -150,7 +151,6 @@ pub struct InnerState {
     pub s2_folder: PathBuf,
     pub launcher_folder: PathBuf,
     pub temp_folder: PathBuf,
-    pub savage2_folder: PathBuf,
     pub cancel_token: CancelToken,
 
     pub settings: Settings,
@@ -193,23 +193,8 @@ impl InnerState {
             self.create_new_settings_file()?;
         }
 
-        // Set the rest of the folder locations based on settings
-        self.set_download_locations()?;
-
-        // Delete everything temp (just in case)
-        clear_folder(&self.temp_folder)?;
-
-        Ok(())
-    }
-
-    fn set_download_locations(&mut self) -> Result<(), String> {
-        self.savage2_folder = PathBuf::from(&self.settings.download_location);
-        // self.savage2_folder.push("Savage 2 - A Tortured Soul");
-
-        // Create the directories if they don't exist
-        std::fs::create_dir_all(&self.savage2_folder)
-            .map_err(|e| format!("Failed to create Savage 2 directory.\n{:?}", e))?;
-
+        // Each download owns a temporary directory. Never recursively clear
+        // a shared location (it could contain an older custom installation).
         Ok(())
     }
 
@@ -230,18 +215,13 @@ impl InnerState {
     }
 
     pub fn save_settings_file(&mut self) -> Result<(), String> {
-        // Delete the old settings (if it exists)
-        let settings_path = self.launcher_folder.join("settings.json");
-        let _ = remove_file(&settings_path);
-
-        // Create settings file
-        let settings_file = File::create(settings_path)
-            .map_err(|e| format!("Failed to create settings file.\n{:?}", e))?;
-
-        // Write to file
-        serde_json::to_writer(settings_file, &self.settings)
-            .map_err(|e| format!("Failed to write to settings file.\n{:?}", e))?;
-
+        // Keep the last usable selection if writing the replacement fails.
+        let mut file = tempfile::NamedTempFile::new_in(&self.launcher_folder)
+            .map_err(|e| format!("Cannot create settings file: {e}"))?;
+        serde_json::to_writer(&mut file, &self.settings)
+            .map_err(|e| format!("Cannot write settings: {e}"))?;
+        file.persist(self.launcher_folder.join("settings.json"))
+            .map_err(|e| format!("Cannot save settings: {e}"))?;
         Ok(())
     }
 }
@@ -268,11 +248,7 @@ fn init(state: tauri::State<State>) -> Result<(), String> {
         }
 
         // Build the profile's root folder
-        let root_folder = state_guard.settings.profile_locations
-            .get(profile)
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_profile_folder(&state_guard.local_data_dir, profile));
+        let root_folder = state_guard.settings.destination(&state_guard.local_data_dir, profile);
 
         let app_profile = S2AppProfile {
             beta: profile == "beta",
@@ -296,10 +272,20 @@ fn init(state: tauri::State<State>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command(async)]
-fn is_initialized(state: tauri::State<State>) -> Result<bool, String> {
-    let state_guard = state.0.read().unwrap();
-    Ok(state_guard.settings.initialized)
+impl Settings {
+    fn profile_location(&self, profile: &str) -> Option<&String> {
+        self.profile_locations.get(profile).filter(|path| !path.is_empty())
+    }
+
+    fn destination(&self, base: &std::path::Path, profile: &str) -> PathBuf {
+        self.profile_location(profile).map(PathBuf::from)
+            .unwrap_or_else(|| default_profile_folder(base, profile))
+    }
+}
+
+#[tauri::command]
+fn has_profile_location(state: tauri::State<State>, profile: String) -> bool {
+    state.0.read().unwrap().settings.profile_location(&profile).is_some()
 }
 
 /// Returns the default install folder for a given profile.
@@ -322,11 +308,7 @@ fn create_app_profile(
     let state_guard = state.0.read().unwrap();
 
     // Use profile-specific location if set, otherwise use the default per-profile folder
-    let root_folder = state_guard.settings.profile_locations
-        .get(&profile)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_profile_folder(&state_guard.local_data_dir, &profile));
+    let root_folder = state_guard.settings.destination(&state_guard.local_data_dir, &profile);
 
     Ok(match app_name.as_str() {
         "Savage 2" => Box::new(S2AppProfile {
@@ -338,6 +320,26 @@ fn create_app_profile(
     })
 }
 
+// Recheck saved selections when a queued operation actually starts. Older
+// settings may overlap, and removable volumes can change between selections.
+fn writable_profile(state: &State, app: &str, profile: &str, install: bool) -> Result<S2AppProfile, String> {
+    if app != "Savage 2" || is_game_running(profile.to_owned()) {
+        return Err("Close the game before changing its files.".into());
+    }
+    let guard = state.0.read().unwrap();
+    let root_folder = destination::validate_saved(&guard.settings, &guard.local_data_dir, profile)?;
+    let target = S2AppProfile {
+        beta: profile == "beta", root_folder, temp_folder: guard.temp_folder.clone(),
+    };
+    drop(guard);
+    if !install && !target.exists() {
+        return Err("Game files are unavailable. Check the drive and install location.".into());
+    }
+    check_install_folder(&target.root_folder)?;
+    destination::remember(&target.root_folder, profile)?;
+    Ok(target)
+}
+
 #[tauri::command(async)]
 async fn download_and_install(
     state: tauri::State<'_, State>,
@@ -347,21 +349,9 @@ async fn download_and_install(
     zip_urls: Vec<String>,
     sig_urls: Vec<String>
 ) -> Result<(), String> {
-    let (app_profile, cancel_token) = {
-        let state_guard = state.0.read().unwrap();
-        // Reset the cancel token before starting
-        state_guard.cancel_token.reset();
-        let token = state_guard.cancel_token.clone();
-        drop(state_guard);
-
-        let profile = create_app_profile(
-            app_name,
-            &state,
-            profile
-        )?;
-        (profile, token)
-    };
-
+    let app_profile = writable_profile(&state, &app_name, &profile, true)?;
+    let cancel_token = state.0.read().unwrap().cancel_token.clone();
+    cancel_token.reset();
     app_profile.download_and_install(
         &app_handle,
         zip_urls,
@@ -380,20 +370,9 @@ async fn patch_update(
     profile: String,
     manifest_url: String,
 ) -> Result<app_profile::PatchResult, String> {
-    let (app_profile, cancel_token) = {
-        let state_guard = state.0.read().unwrap();
-        state_guard.cancel_token.reset();
-        let token = state_guard.cancel_token.clone();
-        drop(state_guard);
-
-        let profile = create_app_profile(
-            app_name,
-            &state,
-            profile
-        )?;
-        (profile, token)
-    };
-
+    let app_profile = writable_profile(&state, &app_name, &profile, false)?;
+    let cancel_token = state.0.read().unwrap().cancel_token.clone();
+    cancel_token.reset();
     app_profile.patch_update(
         &app_handle,
         manifest_url,
@@ -425,12 +404,7 @@ async fn uninstall(
     profile: String,
     manifest_url: String,
 ) -> Result<(), String> {
-    let app_profile = create_app_profile(
-        app_name,
-        &state,
-        profile.clone()
-    )?;
-
+    let app_profile = writable_profile(&state, &app_name, &profile, false)?;
     app_profile.uninstall(&manifest_url).await?;
 
     // Clear the cached installed version since the game is now removed
@@ -447,12 +421,14 @@ fn exists(
     app_name: String,
     profile: String
 ) -> Result<bool, String> {
-    let app_profile = create_app_profile(
-        app_name,
-        &state,
-        profile
-    )?;
-
+    #[cfg(windows)]
+    {
+        let guard = state.0.read().unwrap();
+        if let Some(saved) = guard.settings.profile_location(&profile) {
+            destination::check_drive(std::path::Path::new(saved))?;
+        }
+    }
+    let app_profile = create_app_profile(app_name, &state, profile)?;
     Ok(app_profile.exists())
 }
 
@@ -676,6 +652,10 @@ fn launch(
         profile.clone()
     )?;
 
+    {
+        let guard = state.0.read().unwrap();
+        destination::validate_saved(&guard.settings, &guard.local_data_dir, &profile)?;
+    }
     let replay_path = replay_filename
         .as_deref()
         .map(replays::resolve_replay_launch_path)
@@ -841,15 +821,8 @@ fn detect_installed_version(
             if let Some(version) = record["version"].as_str() { return Ok(Some(version.to_owned())); }
         }
     }
-    // First check if we already have a cached version in settings
-    {
-        let state_guard = state.0.read().unwrap();
-        if let Some(v) = state_guard.settings.profile_versions.get(&profile) {
-            if !v.is_empty() {
-                return Ok(Some(v.clone()));
-            }
-        }
-    }
+    // This command explicitly re-detects when switching folders.
+    let original = state.0.read().unwrap().settings.profile_location(&profile).cloned();
 
     let app_profile = create_app_profile(
         app_name,
@@ -862,6 +835,9 @@ fn detect_installed_version(
     // Cache the detected version in settings
     if let Some(ref version) = detected {
         let mut state_guard = state.0.write().unwrap();
+        if state_guard.settings.profile_location(&profile) != original.as_ref() {
+            return Ok(None);
+        }
         state_guard.settings.profile_versions.insert(profile, version.clone());
         let _ = state_guard.save_settings_file();
     }
@@ -927,51 +903,18 @@ fn get_os() -> String {
     std::env::consts::OS.to_string()
 }
 
-#[tauri::command]
-fn is_dir_empty(path: String) -> bool {
-    match fs::read_dir(path) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(_) => false,
-    }
-}
-
 #[tauri::command(async)]
-async fn set_download_location(
-    state: tauri::State<'_, State>,
-    path: Option<String>,
-) -> Result<(), String> {
-    let mut state_guard = state.0.write().unwrap();
-
-    // If this is None, just use the default
-    if let Some(path) = path {
-        state_guard.settings.download_location = path.clone();
-    }
-
-    state_guard.settings.initialized = true;
-
-    state_guard.set_download_locations()?;
-    state_guard.save_settings_file()?;
-
-    Ok(())
-}
-
-#[tauri::command]
-fn get_download_location(state: tauri::State<'_, State>) -> Result<String, String> {
-    let state_guard = state.0.read().unwrap();
-    Ok(state_guard.settings.download_location.clone())
+fn resolve_install_folder(state: tauri::State<State>, profile: String, path: String) -> Result<String, String> {
+    let guard = state.0.read().unwrap();
+    let resolved = destination::resolve(&guard.settings, &guard.local_data_dir, &profile, path.as_ref())?;
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
 fn get_profile_location(state: tauri::State<'_, State>, profile: String) -> Result<String, String> {
     let state_guard = state.0.read().unwrap();
-    // Return profile-specific location if set, otherwise the default per-profile folder
-    if let Some(loc) = state_guard.settings.profile_locations.get(&profile) {
-        if !loc.is_empty() {
-            return Ok(loc.clone());
-        }
-    }
-    let default_path = default_profile_folder(&state_guard.local_data_dir, &profile);
-    Ok(default_path.to_string_lossy().to_string())
+    Ok(state_guard.settings.destination(&state_guard.local_data_dir, &profile)
+        .to_string_lossy().into_owned())
 }
 
 #[tauri::command(async)]
@@ -980,35 +923,108 @@ async fn set_profile_location(
     profile: String,
     path: String,
 ) -> Result<(), String> {
-    // Validate that the path is writable before saving.
-    // This catches protected locations (Program Files) and Controlled Folder
-    // Access before files are actually downloaded.
-    if !path.is_empty() {
-        let target = std::path::Path::new(&path);
-        // Create the directory so the probe doesn't fail on "not found"
-        let _ = std::fs::create_dir_all(target);
-        let probe = target.join(".s2_write_test");
-        match std::fs::write(&probe, b"probe") {
-            Ok(_) => { let _ = std::fs::remove_file(&probe); }
-            Err(e) => {
-                return Err(format!(
-                    "Cannot write to the selected folder:\n{}\n\n\
-                    {}\n\n\
-                    This can happen if the folder is in a protected location (e.g. Program Files), \
-                    or if Windows Controlled Folder Access is blocking the launcher.\n\
-                    Try choosing a folder under your user directory, or add an exclusion in \
-                    Windows Security > Virus & threat protection > Ransomware protection.",
-                    path, e
-                ));
+    let mut guard = state.0.write().unwrap();
+    let target = destination::resolve(&guard.settings, &guard.local_data_dir, &profile, path.as_ref())?;
+    if target != std::path::Path::new(&path) {
+        return Err(format!("Folder contents changed. Select {} to continue.", target.display()));
+    }
+    check_install_folder(&target)?;
+    save_profile_location(&mut guard, profile, target.to_string_lossy().into_owned())
+}
+
+fn save_profile_location(state_guard: &mut InnerState, profile: String, path: String) -> Result<(), String> {
+    let previous = state_guard.settings.clone();
+    if previous.profile_locations.get(&profile) != Some(&path) {
+        state_guard.settings.profile_versions.remove(&profile);
+    }
+    state_guard.settings.profile_locations.insert(profile, path);
+    state_guard.settings.initialized = true;
+    if let Err(error) = state_guard.save_settings_file() {
+        state_guard.settings = previous;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn check_install_folder(target: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    destination::check_shape(target)?;
+    if target.parent().is_none() {
+        return Err("Choose a game folder inside the drive, such as D:\\Games\\Savage 2.".into());
+    }
+    // A folder picker can return Local AppData itself. It contains the
+    // launcher and other applications, so require a dedicated child folder.
+    #[cfg(windows)]
+    if let Some(base) = BaseDirs::new() {
+        if let (Ok(selected), Ok(local)) = (target.canonicalize(), base.data_local_dir().canonicalize()) {
+            if local.starts_with(&selected) {
+                return Err("Choose a dedicated game folder inside Local AppData, such as Savage 2 CE - Beta.".into());
             }
         }
     }
+    fs::create_dir_all(target)
+        .and_then(|_| tempfile::NamedTempFile::new_in(target))
+        .and_then(|mut probe| probe.write_all(b"probe"))
+        .map_err(|e| format!(
+            "Cannot write to {}. Check that the drive is connected and writable, or choose another folder.\n{e}",
+            target.display()
+        ))
+}
 
-    let mut state_guard = state.0.write().unwrap();
-    state_guard.settings.profile_locations.insert(profile, path);
-    state_guard.settings.initialized = true;
-    state_guard.save_settings_file()?;
-    Ok(())
+#[cfg(test)]
+mod install_folder_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_global_choice_requires_confirmation_and_profile_changes_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = InnerState {
+            local_data_dir: dir.path().join("local"),
+            launcher_folder: dir.path().to_owned(),
+            s2_folder: PathBuf::new(), temp_folder: PathBuf::new(),
+            cancel_token: CancelToken::new(),
+            settings: serde_json::from_str(r#"{"initialized":true,"download_location":"Z:/old"}"#).unwrap(),
+        };
+        assert!(state.settings.profile_location("beta").is_none());
+        let external = dir.path().join("Games é").to_string_lossy().into_owned();
+        for profile in ["latest", "beta", "legacy"] {
+            state.settings.profile_versions.insert(profile.into(), "old".into());
+        }
+        save_profile_location(&mut state, "beta".into(), external.clone()).unwrap();
+        let saved = dir.path().join("settings.json");
+        let reload = || serde_json::from_slice::<Settings>(&fs::read(&saved).unwrap()).unwrap();
+        let settings = reload();
+        assert_eq!(settings.destination(&state.local_data_dir, "beta"), PathBuf::from(&external));
+        assert!(!settings.profile_versions.contains_key("beta"));
+        for profile in ["latest", "legacy"] {
+            assert_eq!(settings.destination(&state.local_data_dir, profile),
+                       default_profile_folder(&state.local_data_dir, profile));
+            assert_eq!(settings.profile_versions[profile], "old");
+        }
+        save_profile_location(&mut state, "latest".into(), "D:/Games/CE".into()).unwrap();
+        assert_eq!(reload().profile_locations["latest"], "D:/Games/CE");
+        state.launcher_folder = saved.clone(); // a file cannot contain a temporary settings file
+        assert!(save_profile_location(&mut state, "beta".into(), "bad".into()).is_err());
+        assert_eq!(state.settings.profile_locations["beta"], external);
+        assert_eq!(reload().profile_locations["beta"], external);
+    }
+
+    #[test]
+    fn validates_destination_without_overwriting_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Games é").join("Savage 2");
+        check_install_folder(&target).unwrap();
+        let sentinel = target.join(".s2_write_test");
+        fs::write(&sentinel, b"user").unwrap();
+        check_install_folder(&target).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"user");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        assert!(check_install_folder(&sentinel.join("bad")).is_err());
+        assert!(check_install_folder(target.ancestors().last().unwrap()).is_err());
+        assert!(check_install_folder(std::path::Path::new("relative")).is_err());
+        #[cfg(windows)]
+        assert!(check_install_folder(BaseDirs::new().unwrap().data_local_dir()).is_err());
+    }
 }
 
 #[tauri::command]
@@ -1415,7 +1431,6 @@ fn main() {
             s2_folder: PathBuf::new(),
             launcher_folder: PathBuf::new(),
             temp_folder: PathBuf::new(),
-            savage2_folder: PathBuf::new(),
             cancel_token: CancelToken::new(),
             settings: Default::default(),
         })))
@@ -1480,7 +1495,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             init,
-            is_initialized,
+            has_profile_location,
 
             download_and_install,
             patch_update,
@@ -1501,10 +1516,8 @@ fn main() {
             fetch_last_modified,
 
             get_os,
-            is_dir_empty,
+            resolve_install_folder,
 
-            set_download_location,
-            get_download_location,
             get_profile_location,
             set_profile_location,
             cancel_task,

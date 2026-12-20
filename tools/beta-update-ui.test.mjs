@@ -42,8 +42,19 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
                 }
                 case "get_beta_snapshot": return f.receipt;
                 case "fetch_remote_version": return "1.0.0.0";
-                case "exists": case "is_initialized": return true;
-                case "get_install_path": case "get_download_location": case "get_profile_location": return "/fixture";
+                case "exists":
+                    if (q.profile === "beta" && f.missing) throw Error("Drive disconnected");
+                    return q.profile !== "beta" || !f.fresh;
+                case "has_profile_location": return !f.fresh;
+                case "download_and_install":
+                    f.installedAt = f.folder;
+                    f.fresh = false;
+                    f.installed = f.remote;
+                    f.receipt = f.snapshot;
+                    return null;
+                case "resolve_install_folder": return q.path + "/Savage 2 CE - Beta";
+                case "set_profile_location": f.folder = q.path; return null;
+                case "get_install_path": case "get_download_location": case "get_profile_location": return f.folder ?? "/fixture";
                 case "patch_update":
                     if (q.profile !== "beta" || !q.manifestUrl.endsWith("/101-1/manifest.json")) throw Error("unexpected patch");
                     f.patches++;
@@ -52,6 +63,7 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
                     return { repaired:["fixture"], skipped:[] };
                 case "tauri": {
                     const m = q.message;
+                    if (m.cmd === "openDialog") return "J:/Games";
                     if (m.cmd === "osType") return "Windows_NT";
                     if (m.cmd === "httpRequest") {
                         const url = m.options.url;
@@ -131,6 +143,30 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
         await beta("Play").waitFor();
         assert.equal(await read("reads"),beforeSwitch,"route views don't issue competing status reads");
         assert.deepEqual(await read("labels"),["Update","Play","Update","Play"]);
+        // A failed drive read must leave a usable path back to another folder.
+        await page.evaluate(() => { window.fixture.missing = true; window.fixture.poll(); });
+        const retry = page.getByRole("button", {name:/check for updates/i}).first();
+        await retry.waitFor({timeout:5000});
+        await page.evaluate(() => { window.fixture.missing = false; });
+        await retry.click();
+        await beta("Play").waitFor({timeout:5000});
+        await beta("Play").locator("..").locator("button[aria-haspopup=menu]").click();
+        await page.getByRole("menuitem",{name:/change install location/i}).click();
+        await page.waitForFunction(() => window.fixture.folder === "J:/Games/Savage 2 CE - Beta", null, {timeout:5000});
+        await beta("Play").waitFor({timeout:5000});
+        // Exercise the actual first-install dialog and queue after switching drives.
+        await page.evaluate(() => {
+            Object.assign(window.fixture, { fresh: true, folder: "C:/Games/Beta", receipt: null });
+            window.fixture.poll();
+        });
+        const install = page.getByRole("button", {name:/^Install /i}).first();
+        await install.click({timeout:5000});
+        const modal = page.getByRole("dialog");
+        await modal.getByRole("button", {name:"C:/Games/Beta"}).click({timeout:5000});
+        await modal.getByRole("button", {name:"J:/Games/Savage 2 CE - Beta"}).waitFor({timeout:5000});
+        await modal.getByRole("button", {name:/^Okay(?:\s+Okay)?$/i}).click({timeout:5000});
+        await beta("Play").waitFor({timeout:5000});
+        assert.equal(await read("installedAt"), "J:/Games/Savage 2 CE - Beta");
         assert.deepEqual(pageErrors,[]);
     } finally { await browser.close(); }
 });

@@ -6,6 +6,7 @@ use crate::utils::CancelToken;
 // pub mod yarg;
 // pub mod official_setlist;
 pub mod s2;
+mod inventory;
 pub mod beta;
 #[cfg(target_os = "windows")]
 mod silent_setup;

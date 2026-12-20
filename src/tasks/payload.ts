@@ -10,7 +10,7 @@ export interface TaskPayload {
     state: TaskState;
     setupDownload?: boolean;
     canCancel?: boolean;
-    setupStep?: "files" | "runtime" | "directx" | "shortcuts" | "windows" | "finishing" | "final_status";
+    setupStep?: "running" | "staged" | "files" | "runtime" | "directx" | "shortcuts" | "windows" | "finishing" | "final_status";
     /** Clock time of the last real change. Repeated native heartbeats do not reset it. */
     activityAt?: number;
     current: number;

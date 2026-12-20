@@ -269,16 +269,15 @@ export function LaunchButton(props: LaunchButtonProps) {
     }
 
     if (version.state === S2States.ERROR) {
-        const buttonChildren = <>
-            <ErrorIcon /> {t("error_exclaim")}
-        </>;
-
-        return <Button
+        return <DropdownButton
             color={ButtonColor.RED}
-            style={props.style}>
-
-            {buttonChildren}
-        </Button>;
+            style={props.style}
+            onClick={() => version.checkForUpdates()}
+            dropdownChildren={<DropdownItem onClick={() => version.changeInstallLocation()}>
+                {t("change_install_location")}
+            </DropdownItem>}>
+            <ErrorIcon /> {t("check_for_updates")}
+        </DropdownButton>;
     }
 
     return <Button
