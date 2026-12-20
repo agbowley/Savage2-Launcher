@@ -22,10 +22,16 @@ export async function showInstallFolderDialog(profile: string) {
     const path = await invoke<string>("get_profile_location", { profile });
     // Older launchers could mark global setup complete without saving the
     // chosen profile. Never silently send that first install to the default.
-    if (await invoke("has_profile_location", { profile }) ||
-        await invoke("exists", { appName: "Savage 2", profile })) return path;
+    if (await invoke("exists", { appName: "Savage 2", profile })) return path;
+    let destination = path;
+    if (await invoke("has_profile_location", { profile })) {
+        // Previous versions saved empty parent folders as final destinations.
+        // Confirm the new child before changing a saved path.
+        destination = await invoke<string>("resolve_install_folder", { profile, path });
+        if (destination === path) return path;
+    }
 
-    const selected = await createAndShowDialog(InstallFolderDialog, { path, profile });
+    const selected = await createAndShowDialog(InstallFolderDialog, { path: destination, profile });
     if (!selected || selected === "cancel") return null;
 
     await invoke("set_profile_location", { profile, path: selected });

@@ -10,7 +10,7 @@ const { outputText } = ts.transpileModule(source, {
 });
 const external = "J:\\Games é\\Savage 2";
 
-function fixture(profile, { saved, exists = false, choice = external, fail = false } = {}) {
+function fixture(profile, { saved, resolved, exists = false, choice = external, fail = false } = {}) {
     const initial = saved ?? "C:/Local/" + profile;
     const writes = [];
     let prompts = 0;
@@ -20,6 +20,10 @@ function fixture(profile, { saved, exists = false, choice = external, fail = fal
             switch (command) {
                 case "get_profile_location": return initial;
                 case "has_profile_location": return !!saved;
+                case "resolve_install_folder":
+                    assert.equal(exists, false);
+                    assert.equal(args.path, initial);
+                    return resolved ?? initial;
                 case "exists": return exists;
                 case "set_profile_location":
                     if (fail) throw new Error("Drive disconnected");
@@ -29,7 +33,7 @@ function fixture(profile, { saved, exists = false, choice = external, fail = fal
             }
         },
         async createAndShowDialog(_, props) {
-            assert.equal(props.path, initial);
+            assert.equal(props.path, resolved ?? initial);
             assert.equal(props.profile, profile);
             prompts++;
             return choice;
@@ -49,11 +53,22 @@ for (const profile of ["latest", "beta", "legacy"]) {
 }
 
 test("saved locations and existing default installs skip the dialog", async () => {
-    for (const options of [{ saved: external }, { exists: true }]) {
+    for (const options of [{ saved: external }, { exists: true }, { saved: external, exists: true }]) {
         const f = fixture("beta", options);
         assert.equal(await f.run(), options.saved ?? "C:/Local/beta");
         assert.equal(f.prompts(), 0);
         assert.deepEqual(f.writes, []);
+    }
+});
+
+test("an older saved parent requires confirmation of the edition folder", async () => {
+    const saved = "J:/Local";
+    const resolved = saved + "/Savage 2 CE - Beta";
+    for (const choice of ["cancel", resolved]) {
+        const f = fixture("beta", { saved, resolved, choice });
+        assert.equal(await f.run(), choice === "cancel" ? null : resolved);
+        assert.equal(f.prompts(), 1);
+        assert.deepEqual(f.writes, choice === "cancel" ? [] : [{ profile: "beta", path: resolved }]);
     }
 });
 

@@ -29,7 +29,7 @@
     "mod_name_placeholder": "Mod name",
     "skip": "Skip",
     "install_folder_title": "Install Folder",
-    "install_folder_body": "Choose an empty folder or an existing Savage 2 installation. For a drive or shared folder, the launcher suggests a separate game folder. Check the path below before continuing.",
+    "install_folder_body": "Choose where to create the game folder, or select an existing installation to reuse it. The full install path is shown below.",
     "folder_not_empty": "The folder selected is not empty! Make sure it doesn't have any files in it.",
     "gold_history_title": "Gold History",
     "no_transactions": "No transactions found",
