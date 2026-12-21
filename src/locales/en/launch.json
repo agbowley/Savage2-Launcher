@@ -1,4 +1,22 @@
 {
+    "update_steps": {
+        "starting": "Starting update",
+        "release": "Checking release",
+        "checking": "Checking files",
+        "staging": "Preparing files",
+        "reading": "Reading archive",
+        "rebuilding": "Rebuilding archive",
+        "saving": "Saving file",
+        "verifying": "Verifying file",
+        "preparing": "Checking changes",
+        "applying": "Installing files",
+        "recovering": "Restoring files",
+        "finishing": "Finishing update",
+        "cleanup": "Cleaning up",
+        "staged": "+{{size}} staged",
+        "read": "{{size}} read",
+        "received": "{{size}} downloaded"
+    },
     "downloading_setup": "Downloading setup",
     "download_waiting_data": "Downloading · waiting for data",
     "preparing_progress": "Preparing files",

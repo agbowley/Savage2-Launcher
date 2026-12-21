@@ -35,6 +35,17 @@ function formatDuration(seconds: number): string {
     return (hours ? hours + ":" + pad(minutes) : minutes) + ":" + pad(seconds % 60);
 }
 
+/** A disk flush can block for several seconds. Older helpers also stay
+ * silent inside archives. Show elapsed time without guessing a percentage. */
+function ElapsedTime({ since, separate }: { since: number, separate: boolean }) {
+    const [now, setNow] = useState(Date.now);
+    useEffect(() => {
+        const timer = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(timer);
+    }, []);
+    return <span>{separate && " · "}{formatDuration(Math.max(0, Math.floor((now - since) / 1000)))}</span>;
+}
+
 const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode, sidebar }: Props) => {
     const { t } = useTranslation("launch");
     const activityAt = payload?.activityAt;
@@ -54,6 +65,47 @@ const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode, side
 
     if (!payload) return <span>{defaultText || t("loading", { ns: "common" })}</span>;
 
+    const step = payload.updateStep;
+    const showElapsed = step === "saving" ||
+        (quiet && activityAt != null && Date.now() - activityAt >= QUIET_THRESHOLD_MS);
+    const timer = showElapsed && activityAt != null ? <ElapsedTime since={activityAt} separate={step !== "saving"} /> : null;
+    if (step) {
+        const label = t(`update_steps.${step}`);
+        const percent = calculatePayloadPercentage(payload);
+        const localBytes = step === "reading" || step === "rebuilding" || step === "verifying";
+        const amount = percent == null ? null : localBytes
+            ? Math.floor(percent) + "%" : payload.current + " / " + payload.total;
+        const growth = step === "staging" && payload.stagedBytes ? formatBytes(payload.stagedBytes) : null;
+        const reads = payload.readBytes ? t("update_steps.read", { size: formatBytes(payload.readBytes) }) : null;
+        const title = <span aria-live="polite">{label}</span>;
+        if (sidebar) return <span className={styles.download_compact}>{title} {amount}{timer}</span>;
+        if (!fullMode) return <span className={styles.transfer}>
+            {title}
+            {(amount || growth || reads || timer) && <span className={styles.update_metric}>
+                {amount}{reads ? " · " + reads : growth && " · +" + growth}{timer}
+            </span>}
+        </span>;
+
+        return <span className={styles.update}>
+            <span className={styles.step}>
+                <Spinner size={12} color="#2ED9FF" />
+                {title}
+                {amount && <span>{amount}</span>}
+                {timer}
+            </span>
+            {(localBytes || step === "saving") && payload.fileName && <span className={styles.filename} title={payload.fileName}>
+                {payload.fileIndex && payload.fileCount ? payload.fileIndex + "/" + payload.fileCount + " · " : ""}
+                {payload.fileName}
+            </span>}
+            {growth && <span>{t("update_steps.staged", { size: growth })}</span>}
+            {reads && <span>{reads}</span>}
+            {localBytes && percent != null &&
+                <span>{formatBytes(payload.current)} / {formatBytes(payload.total)}</span>}
+            {!!payload.downloadedBytes &&
+                <span>{t("update_steps.received", { size: formatBytes(payload.downloadedBytes) })}</span>}
+        </span>;
+    }
+
     const staged = isStaged(payload);
     if (payload.state === "downloading" || staged) {
         const percent = calculatePayloadPercentage(payload);
@@ -71,7 +123,7 @@ const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode, side
             {staged && "≈ "}{formatSpeed(payload.speed)}{eta && " · " + t("transfer_eta", { time: eta })}
         </span>;
         const label = <>
-            <span aria-live="polite">{state}</span>
+            <span aria-live="polite">{state}</span>{!sidebar && !staged && timer}
             {percent != null && <span> {staged && "≈"}{sidebar ? Math.floor(percent) : Math.floor(percent * 10) / 10}%</span>}
             {!fullMode && percent == null && metric && <span> · {metric}</span>}
         </>;

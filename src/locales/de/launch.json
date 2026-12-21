@@ -1,4 +1,22 @@
 {
+    "update_steps": {
+        "starting": "Update startet",
+        "release": "Versionsprüfung",
+        "checking": "Dateiprüfung",
+        "staging": "Vorbereitung",
+        "reading": "Archiv lesen",
+        "rebuilding": "Archivaufbau",
+        "saving": "Speichern",
+        "verifying": "Dateiprüfung",
+        "preparing": "Änderungsprüfung",
+        "applying": "Installation",
+        "recovering": "Wiederherstellung",
+        "finishing": "Abschluss",
+        "cleanup": "Aufräumen",
+        "staged": "+{{size}} vorbereitet",
+        "read": "{{size}} gelesen",
+        "received": "{{size}} geladen"
+    },
     "setup_percent": "Setup-Download {{percent}}%",
     "continue_setup": "Weiter im Setup",
     "play": "Spielen",

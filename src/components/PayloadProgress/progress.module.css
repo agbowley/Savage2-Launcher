@@ -51,14 +51,45 @@
     overflow-wrap: anywhere;
 }
 
-.rate {
+.rate,
+.update_metric {
     font-size: 12px;
     font-weight: 600;
     text-transform: none;
+}
+
+.rate {
     white-space: nowrap;
 }
 
 div:has(> .transfer) {
     padding-block: 8px;
     min-height: 48px;
+}
+
+.update {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 6px 14px;
+    color: rgba(255, 255, 255, 0.8);
+    text-transform: none;
+    font-variant-numeric: tabular-nums;
+}
+
+.step {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: #ffce2e;
+    text-transform: uppercase;
+}
+
+.filename {
+    flex: 1 1 130px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }

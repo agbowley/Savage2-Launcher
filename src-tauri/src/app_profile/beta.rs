@@ -2,7 +2,8 @@
 use super::{Manifest, ManifestFile, PatchResult};
 use crate::utils::CancelToken;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+use super::update_progress;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use tauri::Manager;
@@ -324,33 +325,24 @@ fn update(
     // The update subcommand has no cooperative cancel channel yet. Do not
     // kill the subprocess based on the stdout phase: lines may be buffered
     // while the helper has already started replacing the live files.
-    emit(&app, "pending", 0, 0, false);
+    let _ = app.emit_all("progress_info", update_progress::Event::starting());
     command
         .args(["update", &id])
         .current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = start_helper(&mut command, &cancel)?;
-    let mut result = PatchResult::default();
-    let mut reporter = HelperProgress::default();
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        let Ok(line) = line else { break };
-        if let Some(name) = line.strip_prefix("file ") {
-            result.repaired.push(name.into());
-        }
-        if let Some((state, current, total)) = reporter.parse(&line) {
-            emit(&app, state, current, total, false);
-        }
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let child = start_helper(&mut command, &cancel)?;
+    let (output, repaired) = update_progress::follow(&root, child, |event| {
+        let _ = app.emit_all("progress_info", event);
+    }).map_err(|e| e.to_string())?;
     if !output.status.success() || !receipt(&root).is_some_and(|r| r["snapshot"] == id) {
         return Err(format!(
             "Beta update failed. Close the game and retry. {}",
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    Ok(result)
+    Ok(PatchResult { repaired, ..PatchResult::default() })
 }
 
 fn start_helper(command: &mut Command, cancel: &CancelToken) -> Result<Child, String> {
@@ -366,34 +358,6 @@ fn emit(app: &tauri::AppHandle, state: &str, current: u64, total: u64, can_cance
     }));
 }
 
-#[derive(Default)]
-struct HelperProgress {
-    committed: bool,
-}
-
-impl HelperProgress {
-    fn parse(&mut self, line: &str) -> Option<(&'static str, u64, u64)> {
-        if self.committed { return None; }
-        if line == "committing" || line == "done" {
-            self.committed = true;
-            return Some(("installing", 0, 0));
-        }
-        if line == "preparing" { return Some(("pending", 0, 0)); }
-        let mut p = line.split_whitespace();
-        let (phase, current, total) = (p.next()?, p.next()?.parse::<u64>().ok()?,
-            p.next()?.parse::<u64>().ok()?);
-        if p.next().is_some() || (total > 0 && current > total) { return None; }
-        match phase {
-            "downloading" => Some(("downloading", current, total)),
-            "checking" => Some(("checking", current, total)),
-            // Older helpers only identify stage preparation, not whether bytes
-            // came from the network, local cache or an already staged file.
-            "staging" => Some(("pending", current, total)),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,19 +371,6 @@ mod tests {
         assert_eq!(start_helper(&mut command, &cancel).unwrap_err(), "CANCELLED");
         cancel.reset();
         assert!(start_helper(&mut command, &cancel).unwrap_err().starts_with("Cannot start beta updater:"));
-    }
-
-    #[test]
-    fn helper_progress_distinguishes_bytes_and_local_commit() {
-        let mut p = HelperProgress::default();
-        assert_eq!(p.parse("checking 2 60"), Some(("checking", 2, 60)));
-        assert_eq!(p.parse("staging 0 2"), Some(("pending", 0, 2)));
-        assert_eq!(p.parse("downloading 175 0"), Some(("downloading", 175, 0)));
-        assert_eq!(p.parse("downloading 177 173"), None);
-        assert_eq!(p.parse("preparing"), Some(("pending", 0, 0)));
-        assert_eq!(p.parse("committing"), Some(("installing", 0, 0)));
-        assert_eq!(p.parse("downloading 0 8"), None);
-        assert_eq!(p.parse("done"), None);
     }
 
     #[test]

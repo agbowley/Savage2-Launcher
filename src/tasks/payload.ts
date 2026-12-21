@@ -6,7 +6,18 @@ import { useStore } from "zustand";
 
 export type TaskState = "setup" | "downloading" | "installing" | "verifying" | "checking" | "waiting" | "pending" | "restarting";
 
+/** Update counters are stage-local. Only the three file operations use bytes. */
+export type UpdateStep = "starting" | "release" | "checking" | "staging" | "reading" | "rebuilding" |
+    "saving" | "verifying" | "preparing" | "applying" | "recovering" | "finishing" | "cleanup";
+
 export interface TaskPayload {
+    updateStep?: UpdateStep;
+    fileName?: string;
+    fileIndex?: number;
+    fileCount?: number;
+    stagedBytes?: number;
+    readBytes?: number;
+    downloadedBytes?: number;
     state: TaskState;
     setupDownload?: boolean;
     canCancel?: boolean;
@@ -45,7 +56,8 @@ function computeSpeed(uuid: string, currentBytes: number): number {
 export const isStaged = (payload: TaskPayload) =>
     payload.state === "setup" && payload.setupStep === "staged";
 
-const isTransfer = (payload: TaskPayload) => payload.state === "downloading" || isStaged(payload);
+const isTransfer = (payload: TaskPayload) =>
+    !payload.updateStep && (payload.state === "downloading" || isStaged(payload));
 
 const createPayload = (task: IBaseTask) => {
     const initialPayload: TaskPayload = {
@@ -83,7 +95,7 @@ const usePayload = (uuid?: string) => {
 const calculatePayloadPercentage = (payload?: TaskPayload): number | undefined => {
     if (!payload) return undefined;
 
-    return isTransfer(payload) && Number.isFinite(payload.total) && payload.total > 0 &&
+    return (payload.updateStep != null || isTransfer(payload)) && Number.isFinite(payload.total) && payload.total > 0 &&
         payload.current >= 0 && payload.current <= payload.total
         ? (payload.current / payload.total) * 100 : undefined;
 };
@@ -107,9 +119,13 @@ const updatePayload = (payload: TaskPayload) => {
     if (!previous) return;
     const changed = previous.state !== payload.state || previous.current !== payload.current ||
         previous.total !== payload.total || previous.setupDownload !== payload.setupDownload ||
-        previous.canCancel !== payload.canCancel || previous.setupStep !== payload.setupStep;
+        previous.canCancel !== payload.canCancel || previous.setupStep !== payload.setupStep ||
+        previous.updateStep !== payload.updateStep || previous.fileName !== payload.fileName ||
+        previous.fileIndex !== payload.fileIndex || previous.fileCount !== payload.fileCount ||
+        previous.stagedBytes !== payload.stagedBytes || previous.readBytes !== payload.readBytes ||
+        previous.downloadedBytes !== payload.downloadedBytes;
     if (!changed) return;
-    const sameTransfer = previous.state === payload.state && previous.setupStep === payload.setupStep &&
+    const sameTransfer = isTransfer(previous) && isTransfer(payload) && previous.state === payload.state && previous.setupStep === payload.setupStep &&
         previous.setupDownload === payload.setupDownload && previous.total === payload.total &&
         payload.current >= previous.current && Date.now() - (previous.activityAt ?? 0) < QUIET_THRESHOLD_MS;
     if (!sameTransfer) speedState.delete(current.taskUUID);

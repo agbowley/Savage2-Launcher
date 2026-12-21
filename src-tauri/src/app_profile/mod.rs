@@ -8,6 +8,7 @@ use crate::utils::CancelToken;
 pub mod s2;
 mod inventory;
 pub mod beta;
+mod update_progress;
 #[cfg(target_os = "windows")]
 mod silent_setup;
 

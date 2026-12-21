@@ -1,4 +1,22 @@
 {
+    "update_steps": {
+        "starting": "Iniciando",
+        "release": "Versión",
+        "checking": "Comprobando archivos",
+        "staging": "Preparando archivos",
+        "reading": "Leyendo paquete",
+        "rebuilding": "Reconstruyendo",
+        "saving": "Guardando",
+        "verifying": "Verificando",
+        "preparing": "Revisando cambios",
+        "applying": "Instalando",
+        "recovering": "Restaurando",
+        "finishing": "Finalizando",
+        "cleanup": "Limpiando",
+        "staged": "+{{size}} preparados",
+        "read": "{{size}} leídos",
+        "received": "{{size}} descargados"
+    },
     "setup_percent": "Descargando instalador {{percent}}%",
     "continue_setup": "Seguir en el instalador",
     "play": "Jugar",

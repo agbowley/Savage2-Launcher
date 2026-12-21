@@ -1,4 +1,22 @@
 {
+    "update_steps": {
+        "starting": "Démarrage",
+        "release": "Vérification de version",
+        "checking": "Vérification",
+        "staging": "Préparation",
+        "reading": "Lecture de l’archive",
+        "rebuilding": "Reconstruction",
+        "saving": "Enregistrement",
+        "verifying": "Vérification",
+        "preparing": "Contrôle des fichiers",
+        "applying": "Installation",
+        "recovering": "Restauration",
+        "finishing": "Finalisation",
+        "cleanup": "Nettoyage",
+        "staged": "+{{size}} préparés",
+        "read": "{{size}} lus",
+        "received": "{{size}} téléchargés"
+    },
     "setup_percent": "Téléchargement du programme {{percent}}%",
     "continue_setup": "Continuer dans l’installation",
     "play": "Jouer",

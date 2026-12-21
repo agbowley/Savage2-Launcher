@@ -147,6 +147,84 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
         await update.click();
         await page.waitForFunction(() => !!window.fixture.finishGame);
         await page.locator('a[href="/queue"]').first().press("Enter");
+        // An old installed helper reports completed files, even when every
+        // byte of an archive is reused and there are no network messages.
+        const local = (updateStep,current=0,total=0,extra={}) => emit("progress_info",{
+            state:"pending",current,total,canCancel:false,updateStep,...extra
+        });
+        const meter = page.getByRole("progressbar").first();
+        await local("starting");
+        await wait("Starting update");
+        assert.equal(await meter.getAttribute("aria-valuenow"),null);
+        await local("release");
+        await wait("Checking release");
+        await local("checking",32,952);
+        await wait("32 / 952");
+        await local("checking",32,952,{readBytes:8*1024*1024});
+        await wait("8.00 MB read");
+        assert.ok(Math.abs(Number(await meter.getAttribute("aria-valuenow")) - 3200/952) < 0.01);
+        await local("staging",10,31);
+        await wait("10 / 31");
+        assert.ok(Math.abs(Number(await meter.getAttribute("aria-valuenow")) - 1000/31) < 0.01);
+        await local("staging",10,31,{stagedBytes:5*1024*1024});
+        await wait("+5.00 MB staged");
+        await local("staging",10,31,{stagedBytes:5*1024*1024,readBytes:1024*1024});
+        await wait("1.00 MB read");
+        await wait("+5.00 MB staged");
+        await wait(/· 0:0[6-9]/,8000);
+        await wait("10 / 31");
+        assert.equal(await page.getByText(/ETA |MB\/s/).count(),0);
+        await local("staging",11,31);
+        await wait("11 / 31");
+        const archive = {fileIndex:12, fileCount:31, fileName:"textures-high.s2z"};
+        const gib = 1024**3;
+        await local("reading",gib/4,gib,archive);
+        await wait("Reading archive");
+        await wait("25%");
+        await local("rebuilding",gib,2*gib,{...archive,downloadedBytes:3*1024*1024});
+        await wait("Rebuilding archive");
+        await wait("12/31 · textures-high.s2z");
+        await wait("1.00 GB / 2.00 GB");
+        await wait("3.00 MB downloaded");
+        await wait("50%");
+        assert.equal(await meter.getAttribute("aria-valuenow"),"50");
+        assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
+        assert.equal(await page.getByText(/ETA |MB\/s/).count(),0);
+        if (process.env.S2_ARCHIVE_SCREENSHOT) {
+            await page.waitForTimeout(400);
+            await page.screenshot({path:process.env.S2_ARCHIVE_SCREENSHOT});
+        }
+        await page.locator('a[href="/S2/nightly"]').first().press("Enter");
+        const localButton = page.getByRole("button",{name:/Rebuilding archive/i}).first();
+        await localButton.waitFor();
+        assert.equal(await localButton.evaluate(el => el.style.getPropertyValue("--progress")),"50%");
+        for (const [width,height] of [[1000,575],[1250,700]]) {
+            await page.setViewportSize({width,height});
+            assert.match(await localButton.innerText(),/50%/);
+            assert.ok(await localButton.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+        }
+        await localButton.click();
+        await local("saving",0,0,archive);
+        await wait("Saving file");
+        await wait("12/31 · textures-high.s2z");
+        assert.equal(await meter.getAttribute("aria-valuenow"),null);
+        await wait(/0:0[1-4]/,4000);
+        await local("verifying",gib,2*gib,archive);
+        await wait("Verifying file");
+        await wait("50%");
+        await local("preparing");
+        await wait("Checking changes");
+        assert.equal(await meter.getAttribute("aria-valuenow"),null);
+        await local("applying",3,34);
+        await wait("Installing files");
+        await wait("3 / 34");
+        await local("recovering",1,34);
+        await wait("Restoring files");
+        await local("cleanup",34,34);
+        await wait("Cleaning up");
+        await local("finishing");
+        await wait("Finishing update");
+        assert.equal(await page.getByRole("button",{name:/^Cancel$/}).count(),0);
         // Legacy silent setup may not publish any event after the waiting state.
         await game("setup",0,0,false);
         await wait("Starting setup…");

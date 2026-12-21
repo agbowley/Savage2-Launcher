@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
 const MAGIC: u32 = 0x53325031;
 const VERSION: u32 = 1;
-const MAX_SAFE_JS_INTEGER: u64 = (1u64 << 53) - 1;
+use super::update_progress::MAX_SAFE_JS_INTEGER;
 
 #[repr(C)]
 struct Record {
@@ -148,33 +148,7 @@ impl Plan {
 }
 
 fn staged_bytes(root: &std::path::Path, plan: Option<&Plan>) -> Option<u64> {
-    use std::os::windows::fs::MetadataExt;
-    let state = root.join(".s2-update");
-    const REPARSE: u32 = 0x400;
-    match state.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
-        Ok(m) if m.is_dir() && m.file_attributes() & REPARSE == 0 => {}
-        _ => return None,
-    }
-    let mut total = 0u64;
-    for entry in std::fs::read_dir(state).ok()? {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let Some(key) = name.to_str().and_then(|s| s.strip_suffix(".new")) else { continue };
-        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
-        let limit = match plan {
-            Some(plan) => match plan.slots.get(key) {
-                Some(&size) => size,
-                None => continue,
-            },
-            None => u64::MAX,
-        };
-        let meta = entry.path().symlink_metadata().ok()?;
-        if meta.is_file() && meta.file_attributes() & REPARSE == 0 {
-            total = total.checked_add(meta.len().min(limit))?;
-        }
-    }
-    (total <= MAX_SAFE_JS_INTEGER).then_some(total)
+    super::update_progress::staged_bytes(root, plan.map(|p| &p.slots))
 }
 
 // A retry may start with a receipt or journal from an earlier attempt.

@@ -1,4 +1,22 @@
 {
+    "update_steps": {
+        "starting": "Запуск обновления",
+        "release": "Проверка версии",
+        "checking": "Проверка файлов",
+        "staging": "Подготовка файлов",
+        "reading": "Чтение архива",
+        "rebuilding": "Сборка архива",
+        "saving": "Запись файла",
+        "verifying": "Проверка файла",
+        "preparing": "Проверка изменений",
+        "applying": "Установка",
+        "recovering": "Восстановление",
+        "finishing": "Завершение",
+        "cleanup": "Очистка",
+        "staged": "+{{size}} подготовлено",
+        "read": "Прочитано {{size}}",
+        "received": "{{size}} загружено"
+    },
     "setup_percent": "Загрузка установщика {{percent}}%",
     "continue_setup": "Перейдите в установщик",
     "play": "Играть",
