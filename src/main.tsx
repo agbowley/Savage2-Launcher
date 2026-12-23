@@ -1,3 +1,4 @@
+import { signalAuthRestored } from "./utils/webJoinAuth";
 import React, { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import "./styles.css";
@@ -30,7 +31,7 @@ const App: React.FC = () => {
 
     // Restore auth session on startup
     useEffect(() => {
-        useAuthStore.getState().restoreSession();
+        useAuthStore.getState().restoreSession().finally(signalAuthRestored);
     }, []);
 
     // Sync locale with Rust backend on startup and when language changes

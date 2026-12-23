@@ -57,6 +57,7 @@
         "updater"
       ],
       "identifier": "net.savage2.launcher",
+      "windows": { "wix": { "fragmentPaths": ["wix/server-join.wxs"], "componentRefs": ["Savage2WebJoin"] } },
       "icon": [
         "icons/32x32.png",
         "icons/128x128.png",

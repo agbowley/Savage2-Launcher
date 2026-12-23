@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use phpserz::{PhpParser, PhpToken};
 
 // K2 protocol constants
-const NONRELIABLE_SEQUENCE: u32 = 0xF1B4A29A;
+const NONRELIABLE_SEQUENCE: u32 = 4_053_261_978; // game src/k2/k2_protocol.h
 const PACKET_NORMAL: u8 = 0x01;
 const NETCMD_INFO_REQUEST: u8 = 0x01;
 const NETCMD_INFO: u8 = 0x02;
@@ -26,7 +26,7 @@ static MASTER_CACHE: Mutex<Option<(Vec<MasterServerEntry>, Instant)>> = Mutex::n
 /// if a server temporarily stops responding, we still show its last-known data.
 static LAST_SEEN: Mutex<Option<HashMap<String, (ServerEntry, Instant)>>> = Mutex::new(None);
 
-/// Sliding window of ping samples per server (server ID → Vec<(timestamp, ping_ms)>).
+/// Sliding window of ping samples per server (server ID â†’ Vec<(timestamp, ping_ms)>).
 /// The displayed ping is the minimum value observed within the last 60 seconds.
 const PING_WINDOW_SECS: u64 = 60;
 static PING_HISTORY: Mutex<Option<HashMap<String, Vec<(Instant, u32)>>>> = Mutex::new(None);
@@ -55,6 +55,7 @@ struct UdpServerInfo {
     min_players: u8,
     version: String,
     passworded: bool,
+    reserved: bool,
 }
 
 /// The final server entry sent to the frontend.
@@ -82,15 +83,19 @@ pub struct ServerEntry {
     pub online: bool,
 }
 
-// ── Master server ───────────────────────────────────────────────────────
+// â”€â”€ Master server â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Fetch the server list from the master server, using a 30-second cache.
 async fn fetch_master_list() -> Result<Vec<MasterServerEntry>, String> {
+    fetch_master_list_with_cache(true).await
+}
+
+async fn fetch_master_list_with_cache(allow_cache: bool) -> Result<Vec<MasterServerEntry>, String> {
     // Check cache
     {
         let cache = MASTER_CACHE.lock().map_err(|e| e.to_string())?;
         if let Some((ref entries, ref ts)) = *cache {
-            if ts.elapsed() < Duration::from_secs(MASTER_CACHE_SECONDS) {
+            if allow_cache && ts.elapsed() < Duration::from_secs(MASTER_CACHE_SECONDS) {
                 return Ok(entries.clone());
             }
         }
@@ -138,10 +143,10 @@ fn parse_php_server_list(data: &[u8]) -> Result<Vec<MasterServerEntry>, String> 
     let mut entries = Vec::new();
 
     for _ in 0..num_servers {
-        // Read key (server ID) — skip it
+        // Read key (server ID) â€” skip it
         let _key = parser.read_token().map_err(|e| format!("PHP parse error: {e}"))?;
 
-        // Read value — should be an inner array
+        // Read value â€” should be an inner array
         let inner = parser.read_token().map_err(|e| format!("PHP parse error: {e}"))?;
         let num_fields = match inner {
             PhpToken::Array { elements } => elements,
@@ -161,7 +166,8 @@ fn parse_php_server_list(data: &[u8]) -> Result<Vec<MasterServerEntry>, String> 
         let _ = parser.next_token();
 
         let port_str = fields.get("port").cloned().unwrap_or_default();
-        let port: u16 = port_str.parse().unwrap_or(11235);
+        let Some(port) = port_str.parse::<u16>().ok().filter(|p| *p > 0) else { continue };
+        if fields.get("id").and_then(|s| s.parse::<u32>().ok()).filter(|id| *id > 0).is_none() { continue; }
 
         entries.push(MasterServerEntry {
             id: fields.get("id").cloned().unwrap_or_default(),
@@ -194,7 +200,7 @@ fn token_to_string(token: &PhpToken) -> String {
     }
 }
 
-// ── UDP protocol ────────────────────────────────────────────────────────
+// â”€â”€ UDP protocol â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Build a K2 NETCMD_INFO_REQUEST packet (12 bytes).
 fn build_info_request(server_num: i32) -> Vec<u8> {
@@ -233,7 +239,7 @@ fn parse_info_response(data: &[u8]) -> Option<UdpServerInfo> {
         return None;
     }
 
-    // server_num (i32 LE) — skip
+    // server_num (i32 LE) â€” skip
     if pos + 4 > data.len() {
         return None;
     }
@@ -267,6 +273,7 @@ fn parse_info_response(data: &[u8]) -> Option<UdpServerInfo> {
     pos = new_pos;
 
     let passworded = *data.get(pos)? != 0;
+    let reserved = data.get(pos + 1).copied().unwrap_or(1) != 0;
 
     Some(UdpServerInfo {
         server_name: strip_colour_codes(&server_name),
@@ -279,6 +286,7 @@ fn parse_info_response(data: &[u8]) -> Option<UdpServerInfo> {
         min_players,
         version: strip_colour_codes(&version),
         passworded,
+        reserved,
     })
 }
 
@@ -302,7 +310,7 @@ fn query_server_udp(ip: &str, port: u16) -> Option<(UdpServerInfo, u32)> {
     Some((info, ping))
 }
 
-// ── Helpers ─────────────────────────────────────────────────────────────
+// â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Strip K2 colour codes (^X where X is any character) from a string.
 fn strip_colour_codes(s: &str) -> String {
@@ -316,7 +324,7 @@ fn is_in_game(game_time: &str) -> bool {
     !trimmed.is_empty() && trimmed != "Waiting" && trimmed != "0:00" && trimmed != "00:00"
 }
 
-// ── Tauri command ───────────────────────────────────────────────────────
+// â”€â”€ Tauri command â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command(async)]
 pub async fn fetch_servers() -> Result<Vec<ServerEntry>, String> {
@@ -405,9 +413,9 @@ pub async fn fetch_servers() -> Result<Vec<ServerEntry>, String> {
     drop(ping_cache);
 
     // Build output: only include servers that have responded to UDP at least once.
-    // - If UDP responded this cycle → live data (online=true)
-    // - Else if we have cached UDP data → show cached info (online=false)
-    // - Else (never responded) → skip entirely (stale master entry)
+    // - If UDP responded this cycle â†’ live data (online=true)
+    // - Else if we have cached UDP data â†’ show cached info (online=false)
+    // - Else (never responded) â†’ skip entirely (stale master entry)
     let servers: Vec<ServerEntry> = master_entries
         .iter()
         .zip(results.iter())
@@ -422,7 +430,7 @@ pub async fn fetch_servers() -> Result<Vec<ServerEntry>, String> {
                 stale.ping = 0;
                 Some(stale)
             } else {
-                // Never responded to UDP — stale master entry, skip
+                // Never responded to UDP â€” stale master entry, skip
                 None
             }
         })
@@ -434,4 +442,81 @@ pub async fn fetch_servers() -> Result<Vec<ServerEntry>, String> {
     drop(cache);
 
     Ok(servers)
+}
+
+fn registered_peer(host: &str, port: u16, expected: std::net::SocketAddrV4) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+    if port == 0 || expected.port() != port { return false; }
+    let a = expected.ip().octets();
+    let blocked = a[0] == 0 || a[0] == 10 || a[0] == 127 || a[0] >= 224 ||
+        (a[0] == 100 && (64..=127).contains(&a[1])) || (a[0] == 169 && a[1] == 254) ||
+        (a[0] == 172 && (16..=31).contains(&a[1])) || (a[0] == 192 && (a[1] == 0 || a[1] == 168 || (a[1] == 88 && a[2] == 99))) ||
+        (a[0] == 198 && (a[1] == 18 || a[1] == 19 || (a[1] == 51 && a[2] == 100))) || (a[0] == 203 && a[1] == 0 && a[2] == 113);
+    if blocked { return false; }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() { return ip == *expected.ip() && ip.to_string() == host; }
+    // Handoff address is already pinned by the authenticated API. Here the registry's
+    // host must independently resolve to that exact public IP; never forward a hostname.
+    if host.len() > 253 || !host.contains('.') || !host.split('.').all(|label|
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-') &&
+        label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) { return false; }
+    (format!("{host}."), port).to_socket_addrs().ok().is_some_and(|mut it| it.any(|s| s.ip() == IpAddr::V4(*expected.ip())))
+}
+
+#[tauri::command(async)]
+pub async fn resolve_web_server(id: String, address: String, version: String) -> Result<String, String> {
+    let unavailable = || "The selected server is no longer available. Refresh the website and choose Join again.".to_owned();
+    if id.parse::<u32>().ok().filter(|v| *v > 0).map(|v| v.to_string()) != Some(id.clone()) { return Err(unavailable()); }
+    let peer: std::net::SocketAddrV4 = address.parse().map_err(|_| unavailable())?;
+    if peer.to_string() != address { return Err(unavailable()); }
+    let rows = fetch_master_list_with_cache(false).await?;
+    let mut hits = rows.into_iter().filter(|r| r.id == id);
+    let row = hits.next().ok_or_else(unavailable)?;
+    if hits.next().is_some() { return Err(unavailable()); }
+    tokio::task::spawn_blocking(move || {
+        if !registered_peer(&row.ip, row.port, peer) { return Err(unavailable()); }
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|_| unavailable())?;
+        sock.connect(peer).map_err(|_| unavailable())?;
+        sock.set_read_timeout(Some(Duration::from_millis(UDP_TIMEOUT_MS))).map_err(|_| unavailable())?;
+        let nonce: i32 = rand::random();
+        sock.send(&build_info_request(nonce)).map_err(|_| unavailable())?;
+        let mut buf = [0u8; 4096]; let n = sock.recv(&mut buf).map_err(|_| unavailable())?;
+        if !web_status_matches(&buf[..n], nonce, &version) { return Err(unavailable()); }
+        Ok(peer.to_string())
+    }).await.map_err(|_| unavailable())?
+}
+fn web_status_matches(buf: &[u8], nonce: i32, version: &str) -> bool {
+    buf.len() >= 12 && buf[..4] == NONRELIABLE_SEQUENCE.to_le_bytes() && buf[4] == PACKET_NORMAL &&
+    buf[8..12] == nonce.to_le_bytes() && parse_info_response(buf).is_some_and(|info|
+        info.version == version && !info.passworded && !info.reserved && info.num_players < info.max_players)
+}
+
+#[cfg(test)]
+mod web_peer_tests {
+    use super::*;
+    #[test] fn native_join_requires_a_live_available_compatible_public_reply() {
+        let mut p = vec![0x9a,0xde,0x97,0xf1,1,0,0,2,1,2,3,4];
+        p.extend_from_slice(b"Fixture\0\x03\x10Waiting\0Eden\0Snow\0EU\0\x01\x00Human\0" );
+        p.extend_from_slice(b"2.2.6.29\0\x00\x00");
+        let nonce=0x04030201;
+        assert!(web_status_matches(&p,nonce,"2.2.6.29"));
+        assert!(!web_status_matches(&p,0,"2.2.6.29"));
+        assert!(!web_status_matches(&p,nonce,"2.2.5.1"));
+        let len=p.len();
+        p[len-1]=1; assert!(!web_status_matches(&p,nonce,"2.2.6.29"));
+        p[len-1]=0; p[len-2]=1; assert!(!web_status_matches(&p,nonce,"2.2.6.29"));
+        p[len-2]=0; p[20]=16; assert!(!web_status_matches(&p,nonce,"2.2.6.29"));
+    }
+    #[test] fn request_matches_the_game_wire_header() {
+        assert_eq!(build_info_request(0x04030201), vec![0x9a,0xde,0x97,0xf1,1,0,0,1,1,2,3,4]);
+    }
+    #[test] fn requires_public_matching_registered_endpoint() {
+        for (host, port, addr, allowed) in [
+            ("8.8.8.8", 11235, "8.8.8.8:11235", true),
+            ("8.8.8.8", 11235, "8.8.8.8:11236", false),
+            ("8.8.4.4", 11235, "8.8.8.8:11235", false),
+            ("127.0.0.1", 11235, "127.0.0.1:11235", false),
+            ("10.0.0.1", 11235, "10.0.0.1:11235", false),
+            ("100.64.0.1", 11235, "100.64.0.1:11235", false),
+        ] { assert_eq!(registered_peer(host, port, addr.parse().unwrap()), allowed); }
+    }
 }

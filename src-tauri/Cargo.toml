@@ -12,6 +12,9 @@ edition = "2021"
 [build-dependencies]
 tauri-build = { version = "=1.5.5", features = [] }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "=1.2.56"
+
 [dependencies]
 log = "^0.4"
 tauri-plugin-log = { git = "https://github.com/tauri-apps/plugins-workspace", branch = "v1" }

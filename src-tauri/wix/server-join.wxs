@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="Savage2WebJoin" Guid="F6C0841D-8406-4FA4-B196-A9A3E6E20FB9">
+        <RegistryKey Root="HKMU" Key="Software\Classes\savage2-launcher">
+          <RegistryValue Type="string" Value="URL:Savage 2 launcher" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" KeyPath="yes" />
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[#Path]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

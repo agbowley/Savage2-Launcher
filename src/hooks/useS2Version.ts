@@ -1,3 +1,5 @@
+import type { JoinClaim } from "../utils/webJoin";
+type WebRequest = { claim: JoinClaim; accountId: string };
 import { newerSnapshot } from "../utils/launcherSnapshot";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExtendedReleaseData, getS2ManifestUrl, resolveS2Release, ReleaseChannels } from "./useS2Release";
@@ -50,7 +52,7 @@ export enum S2States {
 export type S2Version = {
     state: S2States,
     play: (skipVerification?: boolean) => Promise<void>,
-    connectToServer: (address: string) => Promise<void>,
+    connectToServer: (address: string, web?: WebRequest) => Promise<void>,
     watchReplay: (replayFilename: string) => Promise<void>,
     stopGame: () => Promise<void>,
     download: () => Promise<void>,
@@ -341,7 +343,8 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         }
     };
 
-    const connectToServer = async (address: string) => {
+    const connectToServer = async (address: string, web?: WebRequest) => {
+        if (web && phase.current !== S2States.AVAILABLE) throw new Error("The selected client is not ready.");
         if (!releaseData) return;
 
         const { msPassword, user } = useAuthStore.getState();
@@ -363,6 +366,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             }
         }
 
+        if (web && phase.current !== S2States.AVAILABLE) throw new Error("The selected client is busy. Choose Join again when it is ready.");
         setState(S2States.LOADING);
 
         try {
@@ -374,12 +378,26 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
                     username: user.username,
                     password: msPassword,
                 });
+                if (web && useAuthStore.getState().user?.accountId !== web.accountId)
+                    throw new Error("Your account changed. Choose Join again.");
                 useAuthStore.setState({ msCookie: msAuth.cookie, msAccountId: msAuth.accountId });
             } catch (e) {
+                if (web) throw new Error("Sign in to the launcher again, then choose Join.");
                 console.warn("MS pre-validation failed:", e);
                 showToast(i18n.t("servers_auth_warning", { ns: "launch" }), "warning");
             }
-            await verifyBeforeLaunch(releaseData);
+            if (web) {
+                const remote = await readReleaseStatus(releaseData);
+                const installed = await invoke<string | null>("detect_installed_version", { appName: "Savage 2", profile });
+                if (!installed || remote.update || installed !== remote.version || remote.version !== web.claim.version)
+                    throw new Error("Update or install the selected client, then choose Join again.");
+                const target = await resolveS2Release(releaseData, await type());
+                if (await invoke<boolean>("verify_files", { appName: "Savage 2", profile, manifestUrl: target.manifestUrl }))
+                    throw new Error("Verify the selected client in the launcher, then choose Join again.");
+                address = await invoke<string>("resolve_web_server", web.claim);
+                if (useAuthStore.getState().user?.accountId !== web.accountId)
+                    throw new Error("Your account changed. Choose Join again.");
+            } else await verifyBeforeLaunch(releaseData);
 
             await invoke("launch", {
                 appName: "Savage 2",
@@ -396,8 +414,9 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
                 setState(S2States.AVAILABLE);
                 return;
             }
-            setState(S2States.ERROR);
-            showErrorDialog(errMsg);
+            if (web) { setState(S2States.CHECKING); void refresh(true); }
+            else setState(S2States.ERROR);
+            showErrorDialog(e instanceof Error ? e.message : errMsg);
             console.error(e);
         }
     };

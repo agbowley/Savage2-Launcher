@@ -9,6 +9,10 @@ mod app_profile;
 mod mods;
 mod replays;
 mod server_browser;
+mod web_join;
+mod web_join_platform;
+#[cfg(target_os = "linux")]
+mod appimage_join;
 
 use app_profile::AppProfile;
 // use app_profile::official_setlist::OfficialSetlistProfile;
@@ -1333,6 +1337,7 @@ fn hidden_install_main(installer_path: &str, installer_args: &str) -> i32 {
 }
 
 fn main() {
+    web_join::argv(&std::env::args().collect::<Vec<_>>());
     // ── WebKitGTK / AppImage compatibility ───────────────────────────
     //
     // The AppImage bundles Ubuntu 22.04's libwebkit2gtk and WebKit process
@@ -1417,7 +1422,8 @@ fn main() {
     let system_tray = SystemTray::new().with_menu(build_tray_menu());
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            web_join::argv(&argv);
             // Another instance was launched — focus the existing window.
             if let Some(window) = app.get_window("main") {
                 let _ = window.show();
@@ -1563,6 +1569,8 @@ fn main() {
 
             // Server browser
             server_browser::fetch_servers,
+            server_browser::resolve_web_server,
+            web_join::take_web_join,
 
             // Master server auth
             ms_authenticate,
@@ -1572,6 +1580,8 @@ fn main() {
             decrypt_string,
         ])
         .setup(|app| {
+            web_join::set_app(app.handle());
+            web_join_platform::setup();
             let window = app.get_window("main").unwrap();
             let _ = set_shadow(&window, true);
 
