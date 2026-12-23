@@ -7,7 +7,7 @@
           <RegistryValue Type="string" Value="URL:Savage 2 launcher" />
           <RegistryValue Name="URL Protocol" Type="string" Value="" KeyPath="yes" />
           <RegistryKey Key="shell\open\command">
-            <RegistryValue Type="string" Value="&quot;[#Path]&quot; &quot;%1&quot;" />
+            <RegistryValue Type="string" Value="&quot;[INSTALLDIR]Savage 2 Launcher.exe&quot; &quot;%1&quot;" />
           </RegistryKey>
         </RegistryKey>
       </Component>

@@ -506,6 +506,39 @@ mod web_peer_tests {
         p[len-1]=0; p[len-2]=1; assert!(!web_status_matches(&p,nonce,"2.2.6.29"));
         p[len-2]=0; p[20]=16; assert!(!web_status_matches(&p,nonce,"2.2.6.29"));
     }
+    #[test]
+    fn connected_local_fixture_echoes_the_game_request_and_advertises_its_exact_build() {
+        use std::{io, thread};
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let advertised = server.local_addr().unwrap();
+        let worker = thread::spawn(move || -> io::Result<()> {
+            let mut buffer = [0u8;64];
+            let (n, source) = server.recv_from(&mut buffer)?;
+            assert!(source.ip().is_loopback());
+            assert_eq!(n,12);
+            assert_eq!(&buffer[..8], &[0x9a,0xde,0x97,0xf1,1,0,0,1]);
+            let mut reply = Vec::from(&buffer[..12]);
+            reply[7]=2;
+            reply.extend_from_slice(b"Fixture\0\x03\x10Waiting\0Eden\0Snow\0EU\0\x01\x00Human\0");
+            reply.extend_from_slice(b"2.2.6.29\0\x00\x00");
+            server.send_to(&reply, source)?;
+            Ok(())
+        });
+        let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket.connect(advertised).unwrap();
+        let nonce:i32=rand::random();
+        socket.send(&build_info_request(nonce)).unwrap();
+        let mut buffer=[0u8;4096];
+        let n=socket.recv(&mut buffer).unwrap();
+        assert!(web_status_matches(&buffer[..n],nonce,"2.2.6.29"));
+        assert!(!web_status_matches(&buffer[..n],nonce,"2.2.5.1"));
+        worker.join().unwrap().unwrap();
+        // The production directory guard still rejects loopback: this exchange
+        // is deliberately not an exception to that guard.
+        assert!(!registered_peer("127.0.0.1",advertised.port(),advertised.to_string().parse().unwrap()));
+    }
     #[test] fn request_matches_the_game_wire_header() {
         assert_eq!(build_info_request(0x04030201), vec![0x9a,0xde,0x97,0xf1,1,0,0,1,1,2,3,4]);
     }

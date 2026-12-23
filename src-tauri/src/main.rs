@@ -10,6 +10,8 @@ mod mods;
 mod replays;
 mod server_browser;
 mod web_join;
+#[cfg(all(test, windows))]
+mod web_join_process_tests;
 mod web_join_platform;
 #[cfg(target_os = "linux")]
 mod appimage_join;
