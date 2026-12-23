@@ -4,7 +4,7 @@ if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted
 if(![Environment]::Is64BitProcess){throw '64-bit registry view required'}
 $wi=New-Object -ComObject WindowsInstaller.Installer
 function MsiProp($file,$name) {
- $db=$wi.OpenDatabase($file,0);$view=$db.OpenView("SELECT Value FROM Property WHERE Property = '$name'");[void]$view.Execute();$r=$view.Fetch();if(!$r){throw 'Missing MSI property'};$v=$r.StringData(1);$view.Close();return $v
+ $db=$wi.OpenDatabase($file,0);$view=$db.OpenView("SELECT Value FROM Property WHERE Property = '$name'");[void]$view.Execute();$r=$view.Fetch();if(!$r){throw 'Missing MSI property'};$v=$r.StringData(1);[void]$view.Close();return [string]$v
 }
 function State($code){return [int]$wi.GetType().InvokeMember('ProductState','GetProperty',$null,$wi,@($code))}
 function Tx([string[]]$Arguments) {
