@@ -1,6 +1,6 @@
 export type JoinClaim = { id: string; address: string; version: string }
 export type JoinChannel = "stable" | "nightly" | "legacy"
-const exactBuild = /^\d{1,5}(?:\.\d{1,5}){2,3}(?:-beta(?:\.\d{1,5})?)?$/
+const exactBuild = /^\d{1,5}(?:\.\d{1,5}){2,3}(?:-beta(?:\.\d{1,5})?)?$/;
 export function chooseChannel(version: string, releases: Record<JoinChannel, string | null>): JoinChannel | null {
     // Match the entire wire build, not the prefix used to group browser tabs.
     // No guessing from the server name or choosing the first ambiguous match.
