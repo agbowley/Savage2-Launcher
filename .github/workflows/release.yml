@@ -1,225 +1,50 @@
-# Deliberately review-only. Do not merge this workflow over the production release workflow.
-# Build and inspect the normal platform bundle types; never upload them, install them,
-# call a live service, or load a production signing credential.
-name: Website JOIN preflight
+# QA-only, NEVER merge over the canonical launcher release workflow.
+name: Windows installed JOIN acceptance
 on:
   push:
     branches: ['review/website-join-ci-20261223']
 permissions:
   contents: read
-
 jobs:
-  # -----------------------------------------------------------
-  #  Lint
-  # -----------------------------------------------------------
-  lint:
-    # Playwright 1.56.1 has an Ubuntu 22.04 browser/dependency target.
-    runs-on: ubuntu-22.04
+  installed-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run ESLint
-        run: npm run lint:nofix
-
-      - name: Check game release selection
-        run: node --test tools/launcher-snapshot.test.mjs tools/web-join.test.cjs
-
-      - name: Check Beta update UI with a simulated local Tauri backend
-        run: |
-          npm run front:build
-          npx --no-install playwright-core install --with-deps chromium
-          node --test tools/beta-update-ui.test.mjs tools/launcher-progress-ui.test.mjs
-
-  # -----------------------------------------------------------
-  #  Build matrix – one job per platform / architecture
-  # -----------------------------------------------------------
-  build:
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        include:
-          - os: windows-latest
-            platform_key: windows-x86_64
-            rust_targets: ''
-            tauri_args: ''
-
-          - os: ubuntu-22.04
-            platform_key: linux-x86_64
-            rust_targets: ''
-            tauri_args: ''
-
-          # macOS builds – ready for when macOS support is added.
-          # Produces unsigned bundles; proper distribution requires
-          # Apple Developer certs (APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD).
-          - os: macos-latest
-            platform_key: darwin-x86_64
-            rust_targets: x86_64-apple-darwin
-            tauri_args: '--target x86_64-apple-darwin'
-
-          - os: macos-latest
-            platform_key: darwin-aarch64
-            rust_targets: aarch64-apple-darwin
-            tauri_args: '--target aarch64-apple-darwin'
-
-    runs-on: ${{ matrix.os }}
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_targets }}
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          key: ${{ matrix.platform_key }}
+          key: windows-x86_64
           save-if: 'false'
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.0-dev \
-            build-essential \
-            curl wget file \
-            libssl-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-
-      - name: Install npm dependencies
-        run: npm ci
-
-      - name: Apply the release's Linux wry compatibility import to a verified local crate
-        if: runner.os == 'Linux'
-        working-directory: src-tauri
+      - run: npm ci
+      - name: Verify unchanged reviewed application payload sources
         shell: bash
         run: |
           set -euo pipefail
-          cargo fetch --locked --target x86_64-unknown-linux-gnu
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, re, subprocess, tarfile
-          base=pathlib.Path(os.environ['RUNNER_TEMP'])/'s2-wry-compat'; base.mkdir()
-          lock=pathlib.Path('Cargo.lock').read_text()
-          m=re.search(r'^name = "wry"\nversion = "(0\.24\.[0-9]+)"\nsource = "registry\+[^"]+"\nchecksum = "([a-f0-9]{64})"',lock,re.M); assert m
-          version,expected=m.groups(); name='wry-'+version
-          cache=pathlib.Path(os.environ.get('CARGO_HOME',pathlib.Path.home()/'.cargo'))/'registry/cache'
-          archive=next(p for p in cache.glob('*/'+name+'.crate') if hashlib.sha256(p.read_bytes()).hexdigest()==expected)
-          with tarfile.open(archive) as t:
-              for member in t:
-                  parts=pathlib.PurePosixPath(member.name).parts
-                  assert parts and parts[0]==name and '..' not in parts and (member.isfile() or member.isdir())
-          subprocess.run(['tar','-xzf',str(archive),'-C',str(base)],check=True)
-          tree=base/name; src=tree/'src/webview/webkitgtk/mod.rs'; original=src.read_text()
-          anchor='use webkit2gtk::{'; assert original.count(anchor)==1
-          src.write_text(original.replace(anchor,'use webkit2gtk::SettingsExt;\n'+anchor,1))
-          with pathlib.Path('Cargo.toml').open('a') as manifest: manifest.write('\n[patch.crates-io]\nwry = { path = '+json.dumps(str(tree))+' }\n')
-          PY
-
-      - name: Prepare runner-only updater signing fixture
+          git diff --quiet 524379e9e693a4c28a26ecb49a029da43eafb182 HEAD -- src src-tauri public package.json package-lock.json
+      - name: Build candidate with disposable updater key and fixture-only next MSI version
         shell: bash
         run: |
           set -euo pipefail
-          key="$RUNNER_TEMP/s2-join-fixture.key"
-          npx --no-install tauri signer generate --ci -p qa-only-not-a-production-key -w "$key" >/dev/null
-          node -e "const f=require('node:fs'),p=require('node:path'),d=process.env.RUNNER_TEMP,k=p.join(d,'s2-join-fixture.key');f.writeFileSync(p.join(d,'s2-join-fixture.json'),JSON.stringify({tauri:{updater:{pubkey:f.readFileSync(k+'.pub','utf8').trim()}}}));f.appendFileSync(process.env.GITHUB_ENV,'TAURI_PRIVATE_KEY='+k+'\nTAURI_KEY_PASSWORD=qa-only-not-a-production-key\n')"
-
-      - name: Build standard Tauri bundles (test trust root, no publishing)
-        shell: bash
-        run: npx --no-install tauri build --ci --config "$RUNNER_TEMP/s2-join-fixture.json" ${{ matrix.tauri_args }}
-
-      - name: Verify native Windows handoff, no installer or active profile
-        if: runner.os == 'Windows'
-        working-directory: src-tauri
-        run: cargo test --release --locked --features custom-protocol web_ -- --test-threads=1
-
-      - name: Inspect actual Windows MSI, native payload and upgrade rows without installation
-        if: runner.os == 'Windows'
-        shell: powershell
+          key="$RUNNER_TEMP/s2-join-installed.key"
+          npx --no-install tauri signer generate --ci -p qa-only -w "$key" >/dev/null
+          export TAURI_PRIVATE_KEY="$key" TAURI_KEY_PASSWORD=qa-only
+          node -e "const fs=require('node:fs'),p=require('node:path'),d=process.env.RUNNER_TEMP;fs.writeFileSync(p.join(d,'s2-install-review.json'),JSON.stringify({package:{version:'1.2.10'},tauri:{updater:{pubkey:fs.readFileSync(p.join(d,'s2-join-installed.key.pub'),'utf8').trim()}}}));"
+          npx --no-install tauri build --ci --config "$RUNNER_TEMP/s2-install-review.json"
+      - name: Real disposable installed MSI upgrade, isolated native protocol and uninstall
+        shell: pwsh
         run: |
-          $ErrorActionPreference='Stop'
-          $dir='src-tauri\target\release'
-          $bundle=@(Get-ChildItem -LiteralPath "$dir\bundle\msi" -Filter '*.msi' -File)
-          if ($bundle.Count -ne 1) { throw 'Expected exactly one MSI' }
-          & .\tools\verify-windows-join-package.ps1 -Msi $bundle[0].FullName -NativeExe "$dir\Savage 2 Launcher.exe" -Evidence "$env:RUNNER_TEMP\s2-join-msi-inspection"
-          if (!(Get-ChildItem -LiteralPath "$dir\bundle\msi" -Filter '*.msi.zip.sig' -File)) { throw 'No CI-signed updater bundle' }
-
-      - name: Verify Linux desktop integration with synthetic XDG fixture
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          fs="$(mktemp -d /tmp/s2-join-XXXXXX)"
-          mkdir -p "$fs/bin"
-          rustc --edition 2021 tools/linux-join-fixture.rs -o "$fs/bin/driver"
-          export S2_JOIN_FIXTURE_DIR="$fs" XDG_DATA_HOME="$fs/data" XDG_CONFIG_HOME="$fs/config" HOME="$fs/home"
-          mkdir -p "$fs/bin" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$HOME"
-          cat > "$fs/bin/xdg-mime" <<'STUB'
-          #!/bin/sh
-          set -eu
-          case "$1" in
-            query) [ "$2" = default ] && [ "$3" = x-scheme-handler/savage2-launcher ]; if [ -f "$XDG_CONFIG_HOME/default" ]; then cat "$XDG_CONFIG_HOME/default"; fi;;
-            default) [ "$2" = net.savage2.launcher.join.desktop ] && [ "$3" = x-scheme-handler/savage2-launcher ]; echo "$2" > "$XDG_CONFIG_HOME/default";;
-            *) exit 2;;
-          esac
-          STUB
-          chmod +x "$fs/bin/xdg-mime"
-          PATH="$fs/bin:$PATH" "$fs/bin/driver"
-          entry="$XDG_DATA_HOME/applications/net.savage2.launcher.join.desktop"
-          grep -Fx 'MimeType=x-scheme-handler/savage2-launcher;' "$entry"
-          grep -Eq '^Exec=".*" %u$' "$entry"
-          grep -Fx 'net.savage2.launcher.join.desktop' "$XDG_CONFIG_HOME/default"
-          echo other.desktop > "$XDG_CONFIG_HOME/default"
-          PATH="$fs/bin:$PATH" "$fs/bin/driver"
-          grep -Fx 'other.desktop' "$XDG_CONFIG_HOME/default"
-          test -n "$(find src-tauri/target/release/bundle/appimage -name '*.AppImage.tar.gz.sig' -type f -print -quit)"
-
-      - name: Check packaged macOS URL declaration and target architecture without installing
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          RUST_TARGET: ${{ matrix.rust_targets }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib, os, plistlib, subprocess
-          target=os.environ['RUST_TARGET']; directory=pathlib.Path('src-tauri/target')/target/'release/bundle/macos'
-          apps=list(directory.glob('*.app')); assert len(apps)==1, apps
-          with (apps[0]/'Contents/Info.plist').open('rb') as stream: info=plistlib.load(stream)
-          schemes=[v for decl in info.get('CFBundleURLTypes',[]) for v in decl.get('CFBundleURLSchemes',[])]
-          assert schemes.count('savage2-launcher')==1 and 'savage2' not in schemes, schemes
-          binary=apps[0]/'Contents/MacOS'/info['CFBundleExecutable']
-          expected='arm64' if target.startswith('aarch64') else 'x86_64'
-          archs=subprocess.check_output(['lipo','-archs',str(binary)], text=True).split()
-          assert expected in archs, archs
-          assert list(directory.glob('*.app.tar.gz.sig')), 'missing QA updater signature'
-          print(f'{apps[0].name}: {archs}, {schemes}')
-          PY
-
-      - name: Discard runner-only signing fixture
+          $bundles=@(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/msi' -File -Filter '*.msi')
+          if($bundles.Count -ne 1){throw 'Expected one new MSI'}
+          & ./tools/verify-hosted-installed-join.ps1 -Candidate $bundles[0].FullName -NativeExe 'src-tauri/target/release/Savage 2 Launcher.exe'
+      - name: Discard disposable signing inputs without uploading artifacts
         if: always()
-        run: node -e "const fs=require('node:fs'),p=require('node:path');for(const n of ['s2-join-fixture.key','s2-join-fixture.key.pub','s2-join-fixture.json'])fs.rmSync(p.join(process.env.RUNNER_TEMP,n),{force:true})"
+        run: node -e "const fs=require('node:fs'),p=require('node:path');for(const f of ['s2-join-installed.key','s2-join-installed.key.pub','s2-install-review.json'])fs.rmSync(p.join(process.env.RUNNER_TEMP,f),{force:true})"
