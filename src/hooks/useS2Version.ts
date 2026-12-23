@@ -1,4 +1,5 @@
 import type { JoinClaim } from "../utils/webJoin";
+import { sameGameAccount } from "../utils/webJoin";
 type WebRequest = { claim: JoinClaim; accountId: string };
 import { newerSnapshot } from "../utils/launcherSnapshot";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -378,8 +379,9 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
                     username: user.username,
                     password: msPassword,
                 });
-                if (web && useAuthStore.getState().user?.accountId !== web.accountId)
-                    throw new Error("Your account changed. Choose Join again.");
+                if (web && (useAuthStore.getState().user?.accountId !== web.accountId ||
+                    !sameGameAccount(web.accountId, msAuth.accountId)))
+                    throw new Error("Your signed-in accounts do not match. Choose Join again.");
                 useAuthStore.setState({ msCookie: msAuth.cookie, msAccountId: msAuth.accountId });
             } catch (e) {
                 if (web) throw new Error("Sign in to the launcher again, then choose Join.");

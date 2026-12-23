@@ -58,3 +58,17 @@ test('signed-out, expired, different account, absent, outdated, playing and ambi
   const r=await run(opt);assert.deepEqual(r.launch,[]);assert.match(r.errors[0],msg)
  }
 })
+
+
+test('Game login and API account IDs must match exactly',()=>{
+ assert.equal(core.sameGameAccount('812',812),true)
+ for(const [api,ms] of [['812',813],['0812',812],['0',0],['-7',-7],['812',NaN],['1',Infinity]])
+  assert.equal(core.sameGameAccount(api,ms),false)
+})
+test('A beta-labelled server uses only the exact published manifest version',()=>{
+ const v='2.2.6.29-beta.2', channels={...defaults,nightly:v}
+ assert.equal(core.chooseChannel(v,channels),'nightly')
+ assert.equal(core.chooseChannel('2.2.6.29',channels),null)
+ assert.equal(core.chooseChannel(v,defaults),null)
+ assert.equal(core.chooseChannel(v,{...channels,legacy:v}),null)
+})
