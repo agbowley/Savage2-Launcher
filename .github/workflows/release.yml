@@ -155,6 +155,11 @@ jobs:
         run: npm ci
 
       - name: Build Tauri app
+        env:
+          # Public release verification key and exact QA-approved, fixed Linux helper.
+          # When either is missing, managed recovery is disabled, never downgraded to v1 bootstrap.
+          S2_BETA_PUBLIC_KEY: ${{ vars.S2_BETA_PUBLIC_KEY }}
+          S2_LINUX_BETA_RECOVERY_HELPER_SHA256: ${{ vars.S2_LINUX_BETA_RECOVERY_HELPER_SHA256 }}
         shell: bash
         run: npx tauri build ${{ matrix.tauri_args }}
 

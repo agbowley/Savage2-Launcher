@@ -932,6 +932,9 @@ impl AppProfile for S2AppProfile {
         if self.beta {
             beta::snapshot(&manifest_url)?;
             if beta::managed_install(&game_folder) && beta::executable(&game_folder).is_file() {
+                #[cfg(target_os = "linux")]
+                return beta::run_managed_linux(game_folder, &manifest_url, app, cancel_token).await;
+                #[cfg(not(target_os = "linux"))]
                 return beta::run(game_folder, &manifest_url, app, cancel_token, None).await;
             }
         }

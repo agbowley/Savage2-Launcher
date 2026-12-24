@@ -61,6 +61,10 @@ machine-uid = "0.5"
 # Version is already pinned transitively by tauri; this reuses the same crate.
 wry = "0.24"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+ring = "0.17"
+
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

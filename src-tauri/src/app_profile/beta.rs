@@ -288,6 +288,31 @@ pub async fn bootstrap(
     seed_helper(root, &bytes, entry)
 }
 
+// Internal outcome only: never match human-formatted errors or stdout as a retry signal.
+enum RunError {
+    Other(String),
+    #[cfg(target_os = "linux")]
+    OldManagedLink,
+}
+impl From<String> for RunError {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+impl From<&str> for RunError {
+    fn from(s: &str) -> Self {
+        Self::Other(s.into())
+    }
+}
+impl RunError {
+    fn message(self) -> String {
+        match self {
+            Self::Other(s) => s,
+            #[cfg(target_os = "linux")]
+            Self::OldManagedLink => super::linux_recovery::GUIDE.into(),
+        }
+    }
+}
 pub async fn run(
     root: PathBuf,
     manifest: &str,
@@ -295,6 +320,95 @@ pub async fn run(
     cancel: &CancelToken,
     bootstrap: Option<tempfile::TempPath>,
 ) -> Result<PatchResult, String> {
+    once(root, manifest, app, cancel, bootstrap)
+        .await
+        .map_err(RunError::message)
+}
+
+#[cfg(target_os = "linux")]
+pub async fn run_managed_linux(
+    root: PathBuf,
+    manifest: &str,
+    app: &tauri::AppHandle,
+    cancel: &CancelToken,
+) -> Result<PatchResult, String> {
+    use super::linux_recovery as recovery;
+    struct Launcher<'a> {
+        root: PathBuf,
+        manifest: &'a str,
+        app: &'a tauri::AppHandle,
+        cancel: &'a CancelToken,
+    }
+    #[async_trait::async_trait]
+    impl recovery::Delivery for Launcher<'_> {
+        type Output = PatchResult;
+        async fn run(
+            &self,
+            temp: Option<tempfile::TempPath>,
+        ) -> Result<PatchResult, recovery::Failure> {
+            once(
+                self.root.clone(),
+                self.manifest,
+                self.app,
+                self.cancel,
+                temp,
+            )
+            .await
+            .map_err(|e| match e {
+                RunError::OldManagedLink => recovery::Failure::OldLink,
+                RunError::Other(s) => recovery::Failure::Other(s),
+            })
+        }
+        async fn get(&self, leaf: &str, cap: u64, show: bool) -> Result<Vec<u8>, String> {
+            // Production origins are fixed by snapshot(); never accept arbitrary URLs or redirects.
+            let base = self
+                .manifest
+                .strip_suffix("manifest.json")
+                .ok_or("Invalid Beta manifest URL.")?;
+            get(
+                &client()?,
+                &format!("{base}{leaf}"),
+                cap,
+                self.cancel,
+                |n| {
+                    if show {
+                        emit(self.app, "downloading_setup", n, cap, true);
+                    }
+                },
+            )
+            .await
+        }
+        fn cancelled(&self) -> bool {
+            self.cancel.is_cancelled()
+        }
+        fn verifying(&self) {
+            emit(self.app, "verifying", 0, 0, true);
+        }
+    }
+    let id = snapshot(manifest)?;
+    let io = Launcher {
+        root: root.clone(),
+        manifest,
+        app,
+        cancel,
+    };
+    recovery::deliver(
+        &io,
+        &root,
+        id,
+        option_env!("S2_BETA_PUBLIC_KEY").unwrap_or(""),
+        option_env!("S2_LINUX_BETA_RECOVERY_HELPER_SHA256").unwrap_or(""),
+    )
+    .await
+}
+
+async fn once(
+    root: PathBuf,
+    manifest: &str,
+    app: &tauri::AppHandle,
+    cancel: &CancelToken,
+    bootstrap: Option<tempfile::TempPath>,
+) -> Result<PatchResult, RunError> {
     let id = snapshot(manifest)?.to_owned();
     let app = app.clone();
     let cancel = cancel.clone();
@@ -309,7 +423,14 @@ fn update(
     app: tauri::AppHandle,
     cancel: CancelToken,
     bootstrap: Option<tempfile::TempPath>,
-) -> Result<PatchResult, String> {
+) -> Result<PatchResult, RunError> {
+    update_process(root,id,cancel,bootstrap,|event| {let _=app.emit_all("progress_info",event);})
+}
+
+fn update_process(
+    root:PathBuf,id:String,cancel:CancelToken,bootstrap:Option<tempfile::TempPath>,
+    mut emit:impl FnMut(update_progress::Event)
+)->Result<PatchResult,RunError>{
     if cancel.is_cancelled() {
         return Err("CANCELLED".into());
     }
@@ -325,7 +446,7 @@ fn update(
     // The update subcommand has no cooperative cancel channel yet. Do not
     // kill the subprocess based on the stdout phase: lines may be buffered
     // while the helper has already started replacing the live files.
-    let _ = app.emit_all("progress_info", update_progress::Event::starting());
+    emit(update_progress::Event::starting());
     command
         .args(["update", &id])
         .current_dir(&root)
@@ -333,14 +454,16 @@ fn update(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = start_helper(&mut command, &cancel)?;
-    let (output, repaired) = update_progress::follow(&root, child, |event| {
-        let _ = app.emit_all("progress_info", event);
-    }).map_err(|e| e.to_string())?;
+    let (output, repaired) = update_progress::follow(&root, child, emit).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    if super::linux_recovery::eligible(output.status.code(), &output.stderr) {
+        return Err(RunError::OldManagedLink);
+    }
     if !output.status.success() || !receipt(&root).is_some_and(|r| r["snapshot"] == id) {
         return Err(format!(
             "Beta update failed. Close the game and retry. {}",
             String::from_utf8_lossy(&output.stderr)
-        ));
+        ).into());
     }
     Ok(PatchResult { repaired, ..PatchResult::default() })
 }
@@ -361,6 +484,34 @@ fn emit(app: &tauri::AppHandle, state: &str, current: u64, total: u64, can_cance
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn actual_managed_process_needs_matching_receipt_and_exact_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".s2-update");
+        std::fs::create_dir(&state).unwrap();
+        // Display readback only; the signing chain is exercised in linux_recovery tests.
+        let receipt = serde_json::json!({"schema":1,"platform":"linux","channel":"beta","snapshot":"50-1"});
+        std::fs::write(state.join("installed.json"),[&[0u8;64][..],receipt.to_string().as_bytes()].concat()).unwrap();
+        let helper = executable(root.path());
+        for (body,id,expected) in [
+            ("echo 'symlink in managed path' >&2; exit 1","50-1","link"),
+            ("echo 'symlink in managed path' >&2; exit 2","50-1","other"),
+            ("echo 'disk full' >&2; exit 1","50-1","other"),
+            ("echo 'symlink in managed path' >&2; exit 0","51-1","other"),
+            ("exit 0","51-1","other"), ("exit 0","50-1","ok"),
+        ]{
+            std::fs::write(&helper,format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&helper,std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut count=0;
+            let outcome=update_process(root.path().to_owned(),id.into(),CancelToken::new(),None,|_|count+=1);
+            assert!(count>0); // the real progress monitor stays wired up
+            let kind=match outcome{Ok(_)=>"ok",Err(RunError::OldManagedLink)=>"link",Err(RunError::Other(_))=>"other"};
+            assert_eq!(kind,expected,"{body}, {id}");
+        }
+    }
 
     #[test]
     fn cancellation_is_authoritative_at_helper_spawn_boundary() {
