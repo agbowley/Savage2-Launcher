@@ -24,11 +24,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
-
-env:
-  TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-  TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+  contents: read
 
 jobs:
   # -----------------------------------------------------------
@@ -154,23 +150,38 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Native launcher regression tests (Linux)
-        if: runner.os == 'Linux'
+      - name: Native launcher regression tests
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         env:
-          S2_BETA_PUBLIC_KEY: ${{ vars.S2_BETA_PUBLIC_KEY }}
-          S2_LINUX_BETA_RECOVERY_HELPER_SHA256: ${{ vars.S2_LINUX_BETA_RECOVERY_HELPER_SHA256 }}
           S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: |
           npm run front:build
           cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Tauri app
+      # A review branch packages exactly the same embedded helper and code, but
+      # creates its own throwaway Tauri signing identity. Production credentials
+      # are available only to a version-tag build.
+      - name: Build Tauri app (QA-only package)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         env:
-          # Public release verification key and exact QA-approved, fixed Linux helper.
-          # When either is missing, managed recovery is disabled, never downgraded to v1 bootstrap.
-          S2_BETA_PUBLIC_KEY: ${{ vars.S2_BETA_PUBLIC_KEY }}
-          S2_LINUX_BETA_RECOVERY_HELPER_SHA256: ${{ vars.S2_LINUX_BETA_RECOVERY_HELPER_SHA256 }}
-          S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ matrix.platform_key == 'linux-x86_64' && startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ matrix.platform_key == 'linux-x86_64' && '1' || '0' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/launcher-review-key"
+          cfg="$RUNNER_TEMP/launcher-review-config.json"
+          ./node_modules/.bin/tauri signer generate --ci --password qa-only --write-keys "$key" >/dev/null
+          node -e 'const fs=require("fs");fs.writeFileSync(process.argv[2],JSON.stringify({tauri:{updater:{pubkey:fs.readFileSync(process.argv[1],"utf8").trim()}}}))' "$key.pub" "$cfg"
+          export TAURI_PRIVATE_KEY="$(cat "$key")"
+          export TAURI_KEY_PASSWORD="qa-only"
+          ./node_modules/.bin/tauri build --config "$cfg" ${{ matrix.tauri_args }}
+
+      - name: Build Tauri app (release signatures)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+          S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ matrix.platform_key == 'linux-x86_64' && '1' || '0' }}
         shell: bash
         run: npx tauri build ${{ matrix.tauri_args }}
 
@@ -212,7 +223,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform_key }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && matrix.platform_key || format('qa-only-{0}', matrix.platform_key) }}
           path: artifacts/
           retention-days: 5
 
