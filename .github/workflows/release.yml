@@ -102,6 +102,8 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          # The last successful Ubuntu AppImage release used Rust 1.100.1.
+          toolchain: ${{ runner.os == 'Linux' && '1.100.1' || 'stable' }}
           targets: ${{ matrix.rust_targets }}
 
       - name: Rust cache
@@ -174,7 +176,13 @@ jobs:
           node -e 'const fs=require("fs");fs.writeFileSync(process.argv[2],JSON.stringify({tauri:{updater:{pubkey:fs.readFileSync(process.argv[1],"utf8").trim()}}}))' "$key.pub" "$cfg"
           export TAURI_PRIVATE_KEY="$(cat "$key")"
           export TAURI_KEY_PASSWORD="qa-only"
-          ./node_modules/.bin/tauri build --config "$cfg" ${{ matrix.tauri_args }}
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            # Applies to nested AppImage tools as well as linuxdeploy.
+            export APPIMAGE_EXTRACT_AND_RUN=1
+            ./node_modules/.bin/tauri build --verbose --config "$cfg" ${{ matrix.tauri_args }}
+          else
+            ./node_modules/.bin/tauri build --config "$cfg" ${{ matrix.tauri_args }}
+          fi
 
       - name: Build Tauri app (release signatures)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -183,7 +191,9 @@ jobs:
           TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
           S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ matrix.platform_key == 'linux-x86_64' && '1' || '0' }}
         shell: bash
-        run: npx tauri build ${{ matrix.tauri_args }}
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
+          npx tauri build ${{ matrix.tauri_args }}
 
       - name: Collect artifacts
         shell: bash
