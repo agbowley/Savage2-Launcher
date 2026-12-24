@@ -154,12 +154,23 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Native launcher regression tests (Linux)
+        if: runner.os == 'Linux'
+        env:
+          S2_BETA_PUBLIC_KEY: ${{ vars.S2_BETA_PUBLIC_KEY }}
+          S2_LINUX_BETA_RECOVERY_HELPER_SHA256: ${{ vars.S2_LINUX_BETA_RECOVERY_HELPER_SHA256 }}
+          S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+        run: |
+          npm run front:build
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build Tauri app
         env:
           # Public release verification key and exact QA-approved, fixed Linux helper.
           # When either is missing, managed recovery is disabled, never downgraded to v1 bootstrap.
           S2_BETA_PUBLIC_KEY: ${{ vars.S2_BETA_PUBLIC_KEY }}
           S2_LINUX_BETA_RECOVERY_HELPER_SHA256: ${{ vars.S2_LINUX_BETA_RECOVERY_HELPER_SHA256 }}
+          S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ matrix.platform_key == 'linux-x86_64' && startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         shell: bash
         run: npx tauri build ${{ matrix.tauri_args }}
 

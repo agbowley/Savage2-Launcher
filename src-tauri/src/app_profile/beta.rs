@@ -173,6 +173,10 @@ pub fn managed_install(root: &Path) -> bool {
 // Only a quick pre-launch hint. Never use local metadata to apply a patch.
 // The helper authenticates everything on update or repair.
 pub fn needs_repair(root: &Path, id: &str) -> bool {
+    // Metadata follows Unix links; a correct signed receipt alone does not mean
+    // an older managed folder can survive the next ordinary update.
+    #[cfg(target_os="linux")]
+    if super::linux_recovery::known_layout(root){return true;}
     let Some(record) = receipt(root) else {
         return true;
     };
@@ -326,11 +330,18 @@ pub async fn run(
 }
 
 #[cfg(target_os = "linux")]
+pub fn packaged_linux_candidate(root:&Path)->bool{
+    option_env!("S2_LINUX_BETA_RECOVERY_SNAPSHOT").is_some_and(|s|!s.is_empty())
+        && !managed_install(root) && super::linux_recovery::known_layout(root)
+}
+
+#[cfg(target_os = "linux")]
 pub async fn run_managed_linux(
     root: PathBuf,
     manifest: &str,
     app: &tauri::AppHandle,
     cancel: &CancelToken,
+    packaged: bool,
 ) -> Result<PatchResult, String> {
     use super::linux_recovery as recovery;
     struct Launcher<'a> {
@@ -398,6 +409,11 @@ pub async fn run_managed_linux(
         id,
         option_env!("S2_BETA_PUBLIC_KEY").unwrap_or(""),
         option_env!("S2_LINUX_BETA_RECOVERY_HELPER_SHA256").unwrap_or(""),
+        Some(recovery::Bundle{
+            snapshot:option_env!("S2_LINUX_BETA_RECOVERY_SNAPSHOT").unwrap_or(""),
+            bytes:include_bytes!(concat!(env!("OUT_DIR"),"/beta-linux-recovery-helper.bin")),
+        }),
+        packaged,
     )
     .await
 }
@@ -484,6 +500,25 @@ fn emit(app: &tauri::AppHandle, state: &str, current: u64, total: u64, can_cance
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_version_beta_package_stock_links_request_repair() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let raw = serde_json::json!({"version":"2.2.6.29","files":{(HELPER):{"size":3,"sha256":"unused"}}}).to_string();
+        let state=root.join(".s2-update");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(root.join("manifest.json"), &raw).unwrap();
+        std::fs::write(executable(root), b"abc").unwrap();
+        let record=serde_json::json!({"schema":1,"channel":"beta","platform":"linux","snapshot":"51215630597-2","manifest":hex::encode(Sha256::digest(raw.as_bytes()))}).to_string();
+        std::fs::write(state.join("installed.json"),[&[0u8;64][..],record.as_bytes()].concat()).unwrap();
+        assert!(!needs_repair(root,"51215630597-2"));
+        std::fs::write(root.join("libluajit-5.1.so.2.1.1761727121"),b"fixture").unwrap();
+        symlink("libluajit-5.1.so.2.1.1761727121",root.join("libluajit-5.1.so")).unwrap();
+        assert!(needs_repair(root,"51215630597-2"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

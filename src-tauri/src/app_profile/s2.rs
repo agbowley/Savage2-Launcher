@@ -931,9 +931,15 @@ impl AppProfile for S2AppProfile {
         if game_folder != self.root_folder { crate::check_install_folder(&game_folder)?; }
         if self.beta {
             beta::snapshot(&manifest_url)?;
+            // Linux full Beta tar intentionally has no signed local receipt. Do not enter
+            // v1 executable seeding on the stock known-alias package; authenticate it first.
+            #[cfg(target_os = "linux")]
+            if beta::packaged_linux_candidate(&game_folder) {
+                return beta::run_managed_linux(game_folder, &manifest_url, app, cancel_token, true).await;
+            }
             if beta::managed_install(&game_folder) && beta::executable(&game_folder).is_file() {
                 #[cfg(target_os = "linux")]
-                return beta::run_managed_linux(game_folder, &manifest_url, app, cancel_token).await;
+                return beta::run_managed_linux(game_folder, &manifest_url, app, cancel_token, false).await;
                 #[cfg(not(target_os = "linux"))]
                 return beta::run(game_folder, &manifest_url, app, cancel_token, None).await;
             }
