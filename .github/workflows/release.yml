@@ -160,6 +160,13 @@ jobs:
           npm run front:build
           cargo test --locked --manifest-path src-tauri/Cargo.toml
 
+      - name: Prefetch pinned AppImage GTK plugin
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash tools/linux-appimage-gtk-pin.sh --prefetch
+          bash tools/test-linux-appimage-gtk-pin.sh
+
       # A review branch packages exactly the same embedded helper and code, but
       # creates its own throwaway Tauri signing identity. Production credentials
       # are available only to a version-tag build.
@@ -179,6 +186,7 @@ jobs:
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             # Applies to nested AppImage tools as well as linuxdeploy.
             export APPIMAGE_EXTRACT_AND_RUN=1
+            source tools/linux-appimage-gtk-pin.sh
             ./node_modules/.bin/tauri build --verbose --config "$cfg" ${{ matrix.tauri_args }}
           else
             ./node_modules/.bin/tauri build --config "$cfg" ${{ matrix.tauri_args }}
@@ -192,7 +200,10 @@ jobs:
           S2_LINUX_BETA_REQUIRE_BUNDLE: ${{ matrix.platform_key == 'linux-x86_64' && '1' || '0' }}
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Linux" ]]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export APPIMAGE_EXTRACT_AND_RUN=1
+            source tools/linux-appimage-gtk-pin.sh
+          fi
           npx tauri build ${{ matrix.tauri_args }}
 
       - name: Collect artifacts
