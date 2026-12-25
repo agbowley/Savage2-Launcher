@@ -485,10 +485,17 @@ fn update_process(
 }
 
 fn start_helper(command: &mut Command, cancel: &CancelToken) -> Result<Child, String> {
-    if cancel.is_cancelled() {
-        return Err("CANCELLED".into());
+    #[cfg(target_os = "linux")]
+    {
+        super::linux_recovery::start_child(command,||cancel.is_cancelled())
     }
-    command.spawn().map_err(|e| format!("Cannot start beta updater: {e}"))
+    #[cfg(not(target_os = "linux"))]
+    {
+        if cancel.is_cancelled() {
+            return Err("CANCELLED".into());
+        }
+        command.spawn().map_err(|e| format!("Cannot start beta updater: {e}"))
+    }
 }
 
 fn emit(app: &tauri::AppHandle, state: &str, current: u64, total: u64, can_cancel: bool) {

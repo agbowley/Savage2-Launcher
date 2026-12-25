@@ -346,6 +346,39 @@ pub fn already_fixed(root: &Path, expected: &ManifestFile) -> Result<bool, Strin
     Ok(hex::encode(h.finalize()) == expected.sha256)
 }
 
+// Linux can report ETXTBSY if another thread's fork momentarily inherits a
+// writable executable descriptor. A failed Command::spawn returns no Child,
+// so only this error is safe to repeat. Never repeat a started updater.
+pub fn start_child(
+    command: &mut std::process::Command,
+    cancelled: impl FnMut() -> bool,
+) -> Result<std::process::Child, String> {
+    retry_busy_spawn(|| command.spawn(), cancelled)
+}
+
+fn retry_busy_spawn<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<T, String> {
+    // Five attempts, at most 375 ms of backoff.
+    for delay in [25, 50, 100, 200, 0] {
+        if cancelled() {
+            return Err("CANCELLED".into());
+        }
+        match spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && delay > 0 => {
+                if cancelled() {
+                    return Err("CANCELLED".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            Err(err) => return Err(format!("Cannot start beta updater: {err}")),
+        }
+    }
+    unreachable!("last attempt always returns")
+}
+
 pub enum Failure {
     OldLink,
     Other(String),
@@ -490,6 +523,92 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
+    #[test]
+    fn busy_exec_retry_starts_exactly_once_after_writer_closes() {
+        let d = sandbox();
+        let root = d.path();
+        let exe = root.join("busy-fixture");
+        fs::write(&exe, b"#!/bin/sh\nprintf x >> marker\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&exe).unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        let close = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(writer);
+        });
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(root);
+        let mut attempts = 0;
+        let mut child = retry_busy_spawn(
+            || {
+                let ret = cmd.spawn();
+                attempts += 1;
+                if attempts == 1 {
+                    assert_eq!(
+                        ret.as_ref().err().and_then(|e| e.raw_os_error()),
+                        Some(libc::ETXTBSY)
+                    );
+                    go.send(()).unwrap();
+                }
+                ret
+            },
+            || false,
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        close.join().unwrap();
+        assert!((2..=5).contains(&attempts));
+        assert_eq!(fs::read(root.join("marker")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn busy_exec_retry_respects_cancel_exhaustion_and_other_errors() {
+        use std::cell::Cell;
+        let tries = Cell::new(0);
+        let cancel = Cell::new(false);
+        let x: Result<(), _> = retry_busy_spawn(
+            || {
+                tries.set(tries.get() + 1);
+                cancel.set(true);
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            },
+            || cancel.get(),
+        );
+        assert_eq!(x.unwrap_err(), "CANCELLED");
+        assert_eq!(tries.get(), 1);
+        tries.set(0);
+        let x: Result<(), _> = retry_busy_spawn(
+            || {
+                tries.set(tries.get() + 1);
+                Err(std::io::Error::from_raw_os_error(libc::EACCES))
+            },
+            || false,
+        );
+        assert!(x.unwrap_err().starts_with("Cannot start beta updater:"));
+        assert_eq!(tries.get(), 1);
+        tries.set(0);
+        let x: Result<(), _> = retry_busy_spawn(
+            || {
+                tries.set(tries.get() + 1);
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            },
+            || false,
+        );
+        assert!(x.unwrap_err().starts_with("Cannot start beta updater:"));
+        assert_eq!(tries.get(), 5);
+        tries.set(0);
+        let x: Result<(), _> = retry_busy_spawn(
+            || {
+                tries.set(tries.get() + 1);
+                Ok(())
+            },
+            || true,
+        );
+        assert_eq!(x.unwrap_err(), "CANCELLED");
+        assert_eq!(tries.get(), 0);
+    }
+
     #[test]
     fn exact_exit_only() {
         assert!(eligible(Some(1), b"symlink in managed path\n"));
@@ -636,10 +755,14 @@ mod tests {
                     .as_ref()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| self.root.join("s2-update"));
-                let out = std::process::Command::new(path)
-                    .args(["update", "41-1"])
+                let mut cmd = std::process::Command::new(path);
+                cmd.args(["update", "41-1"])
                     .current_dir(&self.root)
-                    .output()
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let out = start_child(&mut cmd, || self.cancelled())
+                    .unwrap()
+                    .wait_with_output()
                     .unwrap();
                 if out.status.success() {
                     return Ok(());
@@ -845,10 +968,14 @@ mod tests {
                     .as_ref()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| self.root.join("s2-update"));
-                let out = std::process::Command::new(p)
-                    .args(["update", "51215630597-2"])
+                let mut cmd = std::process::Command::new(p);
+                cmd.args(["update", "51215630597-2"])
                     .current_dir(&self.root)
-                    .output()
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let out = start_child(&mut cmd, || self.cancelled())
+                    .unwrap()
+                    .wait_with_output()
                     .unwrap();
                 if out.status.success() {
                     return Ok(());
@@ -1029,10 +1156,11 @@ mod tests {
             if case == "same-snapshot" || case == "packaged" {
                 assert!(!known_layout(root));
                 // The same stock helper now accepts the repaired directory.
-                assert!(std::process::Command::new(&old_path)
-                    .current_dir(root)
-                    .args(["update", "51215630598-1"])
-                    .status()
+                let mut cmd = std::process::Command::new(&old_path);
+                cmd.current_dir(root).args(["update", "51215630598-1"]);
+                assert!(start_child(&mut cmd, || false)
+                    .unwrap()
+                    .wait()
                     .unwrap()
                     .success());
             }
