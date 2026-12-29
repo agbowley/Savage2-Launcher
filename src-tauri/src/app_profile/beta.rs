@@ -2,7 +2,7 @@
 use super::{Manifest, ManifestFile, PatchResult};
 use crate::utils::CancelToken;
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use super::update_progress;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -204,10 +204,62 @@ pub fn needs_repair(root: &Path, id: &str) -> bool {
     })
 }
 
+// Win32 ERROR_VIRUS_INFECTED and ERROR_VIRUS_DELETED are distinct from
+// ordinary access denied, sharing violations and a missing file.
+fn security_io_code(windows: bool, error: &std::io::Error) -> Option<i32> {
+    if !windows { return None; }
+    error.raw_os_error().filter(|code| matches!(*code, 225 | 226))
+}
+
+fn security_message(code: i32) -> String {
+    format!("Windows security blocked or removed a beta updater file (error {code}). Stop the beta update. Keep antivirus enabled and the file quarantined. Check Windows Security > Virus & threat protection > Protection history for the detection name and contact support. Do not restore or allow the file; wait for a verified release or Microsoft review.")
+}
+
+fn io_message(context: &str, error: &std::io::Error) -> String {
+    if let Some(code) = security_io_code(cfg!(windows), error) {
+        return security_message(code);
+    }
+    format!("{context}: {error}")
+}
+
+// The signed helper is a separate process. Recognize the reported staging
+// operation's exact Rust OS-error suffix only on unsuccessful Windows exits.
+// Do not infer a security detection from a filename, the user's own text,
+// a successful helper, or any other operating system.
+fn helper_security_code(windows: bool, successful: bool, stderr: &[u8]) -> Option<i32> {
+    if !windows || successful { return None; }
+    for line in String::from_utf8_lossy(stderr).lines() {
+        let line = line.strip_prefix("Error: ").unwrap_or(line);
+        let Some(rest) = line.strip_prefix("staging ") else { continue; };
+        let Some((path, detail)) = rest.rsplit_once(": ") else { continue; };
+        if path.is_empty() { continue; }
+        for (code, suffix) in [(225, " (os error 225)"), (226, " (os error 226)")] {
+            if detail.strip_suffix(suffix).is_some_and(|message| !message.trim().is_empty()) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn helper_sha256(path: &Path, cancel: &CancelToken) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| io_message("Cannot open beta updater", &e))?;
+    let mut sha = Sha256::new();
+    let mut bytes = [0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() { return Err("CANCELLED".into()); }
+        let count = file.read(&mut bytes).map_err(|e| io_message("Cannot read beta updater", &e))?;
+        if count == 0 { break; }
+        sha.update(&bytes[..count]);
+    }
+    if cancel.is_cancelled() { return Err("CANCELLED".into()); }
+    Ok(hex::encode(sha.finalize()))
+}
+
 fn installed_helper(root: &Path) -> Result<PathBuf, String> {
     let path = executable(root);
     let metadata = path.symlink_metadata().map_err(|e| {
-        format!("Cannot find the beta updater. Reinstall the signed beta installer. {e}")
+        io_message("Cannot find the beta updater. Verify the signed beta installation or contact support", &e)
     })?;
     if !metadata.is_file() {
         return Err("Expected a regular beta updater executable.".into());
@@ -245,12 +297,19 @@ fn seed_helper(
         .prefix("beta-bootstrap-")
         .suffix(std::env::consts::EXE_SUFFIX)
         .tempfile_in(root)
-        .map_err(|e| e.to_string())?;
-    temp.write_all(bytes).map_err(|e| e.to_string())?;
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    // Never overwrite or run an unknown helper left in a v1 install. A temporary
-    // sibling lets the signed transaction replace it, or recover a pending rename.
-    if executable(root).exists() || managed_install(root) {
+        .map_err(|e| io_message("Cannot create beta updater stage", &e))?;
+    temp.write_all(bytes).map_err(|e| io_message("Cannot write beta updater stage", &e))?;
+    temp.as_file().sync_all().map_err(|e| io_message("Cannot save beta updater stage", &e))?;
+    // Do not retry via a different helper if Windows has just reported a
+    // security block on the installed helper. Never overwrite an unknown helper.
+    let existing = match executable(root).metadata() {
+        Ok(_) => true,
+        Err(e) if security_io_code(cfg!(windows), &e).is_some() =>
+            return Err(io_message("Cannot inspect beta updater", &e)),
+        Err(_) => false,
+    };
+    // A temporary sibling lets the signed transaction replace it or recover a pending rename.
+    if existing || managed_install(root) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -261,7 +320,7 @@ fn seed_helper(
         return Ok(Some(temp.into_temp_path()));
     }
     temp.persist_noclobber(executable(root))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| io_message("Cannot install beta updater stage", &e.error))?;
     Ok(None)
 }
 
@@ -278,12 +337,13 @@ pub async fn bootstrap(
         return Err("Invalid beta updater size.".into());
     }
     let path = executable(root);
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() == entry.size)
-        && super::s2::S2AppProfile::sha256_file(&path)? == entry.sha256
-    {
-        return Ok(None);
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() && m.len() == entry.size => {
+            if helper_sha256(&path,cancel)? == entry.sha256 { return Ok(None); }
+        }
+        Err(e) if security_io_code(cfg!(windows), &e).is_some() =>
+            return Err(io_message("Cannot inspect beta updater", &e)),
+        _ => {}
     }
     let base = manifest.strip_suffix("manifest.json").unwrap();
     let bytes = get(client, &format!("{base}files/{HELPER}"), entry.size, cancel,
@@ -470,16 +530,22 @@ fn update_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = start_helper(&mut command, &cancel)?;
-    let (output, repaired) = update_progress::follow(&root, child, emit).map_err(|e| e.to_string())?;
+    let (output, repaired) = update_progress::follow(&root, child, emit)
+        .map_err(|e| io_message("Cannot read beta updater result", &e))?;
     #[cfg(target_os = "linux")]
     if super::linux_recovery::eligible(output.status.code(), &output.stderr) {
         return Err(RunError::OldManagedLink);
     }
-    if !output.status.success() || !receipt(&root).is_some_and(|r| r["snapshot"] == id) {
-        return Err(format!(
-            "Beta update failed. Close the game and retry. {}",
-            String::from_utf8_lossy(&output.stderr)
-        ).into());
+    if !output.status.success() {
+        if let Some(code) = helper_security_code(cfg!(windows), false, &output.stderr) {
+            return Err(security_message(code).into());
+        }
+        return Err(format!("Beta update failed ({}). {}",
+            output.status, String::from_utf8_lossy(&output.stderr)).into());
+    }
+    if !receipt(&root).is_some_and(|r| r["snapshot"] == id) {
+        return Err(format!("Beta update did not produce the expected verified receipt. {}",
+            String::from_utf8_lossy(&output.stderr)).into());
     }
     Ok(PatchResult { repaired, ..PatchResult::default() })
 }
@@ -494,7 +560,7 @@ fn start_helper(command: &mut Command, cancel: &CancelToken) -> Result<Child, St
         if cancel.is_cancelled() {
             return Err("CANCELLED".into());
         }
-        command.spawn().map_err(|e| format!("Cannot start beta updater: {e}"))
+        command.spawn().map_err(|e| io_message("Cannot start beta updater", &e))
     }
 }
 
@@ -564,6 +630,42 @@ mod tests {
         assert_eq!(start_helper(&mut command, &cancel).unwrap_err(), "CANCELLED");
         cancel.reset();
         assert!(start_helper(&mut command, &cancel).unwrap_err().starts_with("Cannot start beta updater:"));
+    }
+
+    #[test]
+    fn security_errors_use_only_windows_typed_codes_and_failed_staging_stderr() {
+        for code in [225, 226] {
+            let error=std::io::Error::from_raw_os_error(code);
+            assert_eq!(security_io_code(true,&error),Some(code));
+            assert_eq!(security_io_code(false,&error),None);
+            let message=io_message("Cannot stage beta file",&error);
+            if cfg!(windows) { assert_eq!(message,security_message(code)); }
+            else { assert!(message.starts_with("Cannot stage beta file:")); }
+            let exact=format!("staging s2-update.exe: Operation did not complete successfully because the file contains a virus or potentially unwanted software. (os error {code})");
+            assert_eq!(helper_security_code(true,false,exact.as_bytes()),Some(code));
+            assert_eq!(helper_security_code(true,true,exact.as_bytes()),None);
+            assert_eq!(helper_security_code(false,false,exact.as_bytes()),None);
+            let prefixed=format!("Error: {exact}\r\n");
+            assert_eq!(helper_security_code(true,false,prefixed.as_bytes()),Some(code));
+            let message=security_message(code);
+            assert!(message.contains("Keep antivirus enabled"));
+            assert!(message.contains("Protection history"));
+            assert!(message.contains("Do not restore or allow"));
+        }
+        for code in [2, 5, 32] {
+            assert_eq!(security_io_code(true,&std::io::Error::from_raw_os_error(code)),None);
+        }
+        for text in [
+            "staging s2-update.exe: Access denied (os error 5)",
+            "staging s2-update.exe: Sharing violation (os error 32)",
+            "staging game/mod (os error 225): File not found (os error 2)",
+            "staging game/mod (os error 226)",
+            "staging s2-update.exe: (os error 225)",
+            "an arbitrary filename (os error 225)",
+            "staging unrelated: error (os error 225) other text",
+        ] {
+            assert_eq!(helper_security_code(true,false,text.as_bytes()),None,"{text}");
+        }
     }
 
     #[test]
