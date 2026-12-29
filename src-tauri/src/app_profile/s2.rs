@@ -803,6 +803,7 @@ impl S2AppProfile {
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
             if name == "savage2" || name == "savage2.x86_64" || name == "s2-update"
+                || name == "savage2_update" || name == "savage2_update.bin"
                 || name.ends_with(".sh")
                 || name.ends_with(".so")
             {
@@ -1118,6 +1119,8 @@ impl AppProfile for S2AppProfile {
         // If nothing needs downloading, we're already up to date
         if to_download.is_empty() {
             Self::save_inventory(&game_folder, &manifest_text)?;
+            #[cfg(unix)]
+            Self::set_executable_recursive(&game_folder);
             return Ok(PatchResult::default());
         }
 
@@ -1908,6 +1911,22 @@ mod beta_recovery_tests {
         assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
         S2AppProfile::commit_patch(stage(), &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"replacement");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_updater_files_are_executable_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["savage2_update", "savage2_update.bin", "license.txt"] {
+            let target = dir.path().join(name);
+            S2AppProfile::commit_patch(S2AppProfile::stage_patch(&target).unwrap(), &target).unwrap();
+        }
+        S2AppProfile::set_executable_recursive(dir.path());
+        let executable = |name| fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o111 != 0;
+        assert!(executable("savage2_update"));
+        assert!(executable("savage2_update.bin"));
+        assert!(!executable("license.txt"));
     }
 
     #[test]
