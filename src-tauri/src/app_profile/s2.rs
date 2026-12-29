@@ -21,42 +21,11 @@ const INSTALL_DECLINED: &str = "Installation was cancelled — administrator per
 #[cfg(target_os = "windows")]
 const VCREDIST_ARGS: &str = "/install /quiet /norestart";
 
-/// Held while the VC++ runtime is updated before a launch.
+/// Serializes launch/install repair and remembers a bounded session cooldown.
 #[cfg(target_os = "windows")]
-static VCREDIST_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Major, minor and build of a VC++ runtime.
-#[cfg(any(target_os = "windows", test))]
-type VcVersion = [u32; 3];
-
-/// `shipped_x64` is None when the game has no x64 installer or its version
-/// cannot be read. Any registered runtime is then good enough.
-#[cfg(any(target_os = "windows", test))]
-fn vcredist_is_current(shipped_x64: Option<VcVersion>, installed_x64: Option<VcVersion>, any_registered: bool) -> bool {
-    match shipped_x64 {
-        Some(shipped) => installed_x64.map_or(false, |installed| installed >= shipped),
-        None => any_registered,
-    }
-}
-
-/// Parse a file version such as "14.42.34438.0". The last part is not in the registry.
-#[cfg(any(target_os = "windows", test))]
-fn parse_file_version(version: &str) -> Option<VcVersion> {
-    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
-    Some([parts.next()??, parts.next()??, parts.next()??])
-}
-
-/// Parse the `reg query` output of a VC++ runtime key.
-#[cfg(any(target_os = "windows", test))]
-fn parse_vc_runtime(output: &str) -> Option<VcVersion> {
-    let value = |name: &str| output.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        if parts.next()? != name || parts.next()? != "REG_DWORD" { return None; }
-        u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()
-    });
-    if value("Installed")? != 1 { return None; }
-    Some([value("Major")?, value("Minor")?, value("Bld")?])
-}
+static VCREDIST_UPDATE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+#[cfg(target_os="windows")]
+static VCREDIST_RESTART: vcredist::RestartLatch = vcredist::RestartLatch::new();
 
 /// Run Beta NSIS silently and monitor its actual exit. The mapping only
 /// drives the launcher UI. Other prereqs preserve their existing hidden desktop.
@@ -64,7 +33,8 @@ fn parse_vc_runtime(output: &str) -> Option<VcVersion> {
 fn run_elevated_and_wait(
     exe_path: &str, args: &str,
     mut beta_progress: Option<(&tauri::AppHandle, silent_setup::Monitor<'_>)>,
-) -> Result<(), String> {
+    verified_vc: Option<&vcredist::VerifiedStage>,
+) -> Result<u32, String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::mem;
@@ -112,7 +82,12 @@ fn run_elevated_and_wait(
     }
 
     let verb = to_wide("runas");
-    let (file, params) = if beta_progress.is_some() {
+    let vc_dir = verified_vc.and_then(|stage|stage.path().parent())
+        .map(|dir|to_wide(&dir.to_string_lossy()));
+    let (file, params) = if let Some(stage)=verified_vc {
+        // Never send a game-directory path through the elevated hidden wrapper.
+        (to_wide(stage.path().to_str().ok_or("Invalid staged runtime path")?),to_wide(VCREDIST_ARGS))
+    } else if beta_progress.is_some() {
         (to_wide(exe_path), to_wide(args))
     } else {
         let launcher = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -122,13 +97,14 @@ fn run_elevated_and_wait(
         (to_wide(path), to_wide(&format!(r#"--hidden-install "{exe_path}" "{escaped}""#)))
     };
 
-    unsafe {
+    let exit_code=unsafe {
         let mut sei: SHELLEXECUTEINFOW = mem::zeroed();
         sei.cbSize = mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
         sei.lpVerb = verb.as_ptr();
         sei.lpFile = file.as_ptr();
         sei.lpParameters = params.as_ptr();
+        if let Some(dir)=&vc_dir { sei.lpDirectory=dir.as_ptr(); }
         sei.nShow = SW_HIDE;
 
         if ShellExecuteExW(&mut sei) == 0 {
@@ -186,19 +162,18 @@ fn run_elevated_and_wait(
             if beta_progress.is_some() && exit_code != 0 {
                 return Err(format!("Beta setup did not finish (code {exit_code}). Retry in the same folder to reuse verified files."));
             }
-            // 3010: installed, restart needed. 1638: a newer version is already there.
-            if matches!(exit_code, 3010 | 1638) {
-                log::info!("Installer finished with code {exit_code}: {exe_path}");
+            if verified_vc.is_some() && vcredist::accepted_exit(exit_code) {
+                if exit_code == 3010 { log::warn!("VC++ runtime repair requires a Windows restart."); }
             } else if exit_code != 0 {
                 return Err(format!(
                     "Installer exited with error code {}.\nPath: {}\nArgs: {}",
                     exit_code, exe_path, args
                 ));
             }
+            exit_code
         }
-    }
-
-    Ok(())
+    };
+    Ok(exit_code)
 }
 
 pub struct S2AppProfile {
@@ -457,7 +432,7 @@ impl S2AppProfile {
                         .with_manifest(installer_url, cancel.clone());
                     (&app, monitor)
                 });
-                run_elevated_and_wait(&installer, &args, progress)?;
+                run_elevated_and_wait(&installer, &args, progress, None)?;
 
                 if let Some(expected) = expected {
                     let _ = app.emit_all("progress_info", serde_json::json!({
@@ -588,7 +563,7 @@ impl S2AppProfile {
             // Offload the blocking WaitForSingleObject to a dedicated thread
             // so we don't starve the async executor during long installs.
             tauri::async_runtime::spawn_blocking(move || {
-                run_elevated_and_wait(&owned_exe, &owned_args, None)
+                run_elevated_and_wait(&owned_exe, &owned_args, None, None)
             }).await.map_err(|e| format!("Task join error: {:?}", e))??;
         }
 
@@ -607,61 +582,51 @@ impl S2AppProfile {
         Ok(())
     }
 
-    /// Query a VC++ runtime key, or None when it is not registered.
-    #[cfg(target_os = "windows")]
-    fn query_vc_runtime(arch: &str) -> Option<String> {
-        use std::os::windows::process::CommandExt;
-        Command::new("reg")
-            .args(["query", &format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{arch}")])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    #[cfg(target_os="windows")]
+    fn has_x64_package(&self)->bool{
+        self.find_game_folder().join("VC_redist.x64.exe").symlink_metadata().is_ok()
     }
 
-    /// Version of the x64 runtime installer that comes with the game.
-    #[cfg(target_os = "windows")]
-    fn shipped_vcredist_x64(&self) -> Option<VcVersion> {
-        Self::read_pe_version(&self.find_game_folder().join("VC_redist.x64.exe"))
-            .and_then(|v| parse_file_version(&v))
-    }
-
-    /// Remember that this runtime version was offered, so a failed or declined
-    /// installation does not ask for elevation again at every launch.
-    #[cfg(target_os = "windows")]
-    fn vcredist_marker(&self, version: VcVersion) -> PathBuf {
-        let [major, minor, build] = version;
-        self.temp_folder.join(format!("vcredist-x64-{major}.{minor}.{build}.attempted"))
-    }
-
-    /// Existing installations get game updates without going through install(),
-    /// so bring an outdated x64 runtime up to date before the game starts.
-    /// Only an update that is still running stops the launch.
-    #[cfg(target_os = "windows")]
-    fn update_vcredist_before_launch(&self) -> Result<(), String> {
-        let _guard = match VCREDIST_UPDATE.try_lock() {
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err("The Visual C++ runtime is still being installed. Try again in a moment.".into());
-            }
-            other => other,
+    /// Install only a separately pinned package from a fresh, locked launcher
+    /// stage. Decline/failure cool down for this session, not forever.
+    #[cfg(target_os="windows")]
+    fn repair_vcredist_x64(&self,explicit:bool)->Result<(),String>{
+        let mut attempt=match VCREDIST_UPDATE.try_lock(){
+            Ok(guard)=>guard,
+            Err(std::sync::TryLockError::WouldBlock)=>return Err("The Visual C++ runtime is still being installed. Try again in a moment.".into()),
+            Err(std::sync::TryLockError::Poisoned(_))=>return Err(format!("Cannot safely retry Visual C++ repair. {}",vcredist::REPAIR)),
         };
-        let Some(version) = self.shipped_vcredist_x64() else { return Ok(()) };
-        let marker = self.vcredist_marker(version);
-        if marker.exists() || self.is_vcredist_installed() { return Ok(()); }
-
-        // Without the marker every launch would ask again.
-        if let Err(e) = fs::create_dir_all(&self.temp_folder).and_then(|_| fs::write(&marker, "")) {
-            log::warn!("VC++ Redistributable update skipped, cannot write {}: {e}", marker.display());
+        if VCREDIST_RESTART.needs_restart(){return Err(vcredist::RESTART_REQUIRED.into());}
+        if vcredist::current(true,vcredist::query("x64"),None){return Ok(());}
+        if vcredist::on_cooldown(attempt.as_ref().map(|t|t.elapsed()),explicit){
+            log::warn!("{}",vcredist::REPAIR);
             return Ok(());
         }
-        let installer = self.find_game_folder().join("VC_redist.x64.exe");
-        log::info!("Updating VC++ Redistributable to {version:?}...");
-        match run_elevated_and_wait(&installer.to_string_lossy(), VCREDIST_ARGS, None) {
-            Ok(_) => log::info!("VC++ Redistributable update finished."),
-            Err(e) => log::warn!("VC++ Redistributable update failed, launching anyway: {e}"),
+        let source=inventory::file(&self.find_game_folder(),"VC_redist.x64.exe")?;
+        let stage=vcredist::VerifiedStage::prepare(&source,&self.temp_folder)?;
+        // A verified stage may now request ordinary user-consented elevation.
+        let outcome=run_elevated_and_wait("",VCREDIST_ARGS,None,Some(&stage));
+        *attempt=Some(std::time::Instant::now());
+        let exit=outcome?;
+        VCREDIST_RESTART.note_exit(exit);
+        let installed=vcredist::current(true,vcredist::query("x64"),None);
+        if exit==3010{return Err(vcredist::RESTART_REQUIRED.into());}
+        if !installed {
+            return Err(format!("The required x64 runtime is not detected after setup. {}",vcredist::REPAIR));
         }
         Ok(())
+    }
+
+    #[cfg(target_os="windows")]
+    fn update_vcredist_before_launch(&self)->Result<(),String>{
+        if VCREDIST_RESTART.needs_restart(){return Err(vcredist::RESTART_REQUIRED.into());}
+        if !self.has_x64_package(){return Ok(());}
+        // A second launch must wait while a repair is already in progress.
+        match self.repair_vcredist_x64(false){
+            Err(e) if e=="The Visual C++ runtime is still being installed. Try again in a moment." || e==vcredist::RESTART_REQUIRED=>Err(e),
+            Err(e)=>{log::warn!("VC++ runtime repair did not complete: {e} {}",vcredist::REPAIR);Ok(())},
+            Ok(())=>Ok(()),
+        }
     }
 
     // ── Patch-update helpers ──────────────────────────────────────────
@@ -695,7 +660,7 @@ impl S2AppProfile {
     }
 
     /// Stage beside the live file so replacement never needs a cross-drive copy.
-    fn stage_patch(target: &Path) -> Result<tempfile::TempPath, String> {
+    pub(super) fn stage_patch(target: &Path) -> Result<tempfile::TempPath, String> {
         let parent = target.parent().ok_or("Missing patch destination folder")?;
         fs::create_dir_all(parent)
             .and_then(|_| tempfile::NamedTempFile::new_in(parent))
@@ -703,7 +668,7 @@ impl S2AppProfile {
             .map_err(|e| enrich_io_error(&format!("Cannot stage update in {}.", parent.display()), &e))
     }
 
-    fn commit_patch(staged: tempfile::TempPath, target: &Path) -> Result<(), String> {
+    pub(super) fn commit_patch(staged: tempfile::TempPath, target: &Path) -> Result<(), String> {
         staged.persist(target)
             .map_err(|e| enrich_io_error(&format!("Failed to replace {}.", target.display()), &e.error))
     }
@@ -713,75 +678,6 @@ impl S2AppProfile {
         let staged = Self::stage_patch(&path)?;
         fs::write(&staged, text).map_err(|e| format!("Cannot save inventory in {}: {e}", folder.display()))?;
         Self::commit_patch(staged, &path)
-    }
-
-    /// Download a single file via streaming with cumulative progress reporting.
-    async fn download_file_with_progress(
-        app: &tauri::AppHandle,
-        client: &reqwest::Client,
-        url: &str,
-        output_path: &Path,
-        already_downloaded: u64,
-        total_size: u64,
-        cancel_token: &CancelToken,
-    ) -> Result<(), String> {
-        use futures_util::StreamExt;
-
-        let _ = app.emit_all("progress_info", ProgressPayload {
-            state: "downloading".into(), current: already_downloaded, total: total_size,
-        });
-        let resp = crate::utils::download_read(Some(cancel_token), client.get(url).send()).await?;
-
-        if !resp.status().is_success() {
-            let code = resp.status().as_u16();
-            if (400..500).contains(&code) {
-                // 4xx = file not found / not accessible on the server
-                return Err(format!("FILE_UNAVAILABLE:{}:{}", code, url));
-            }
-            return Err(format!(
-                "Download failed with HTTP {} for `{}`.",
-                code, url
-            ));
-        }
-
-        let mut file = File::create(output_path)
-            .map_err(|e| format!("Failed to create `{}`.\n{:?}", output_path.display(), e))?;
-
-        let declared_bytes = resp.content_length();
-        let mut stream = resp.bytes_stream();
-        let result = async {
-            let mut file_downloaded = 0u64;
-            let mut last = std::time::Instant::now();
-            let report = |bytes| {
-                let current = already_downloaded + bytes;
-                let _ = app.emit_all("progress_info", ProgressPayload {
-                    state: "downloading".into(),
-                    current,
-                    total: if current <= total_size { total_size } else { 0 },
-                });
-            };
-            while let Some(bytes) = crate::utils::download_read(Some(cancel_token), async {
-                stream.next().await.transpose()
-            }).await? {
-                use std::io::Write;
-                file.write_all(&bytes).map_err(|e| format!("Write error. {e}"))?;
-                file_downloaded += bytes.len() as u64;
-                if last.elapsed() >= std::time::Duration::from_millis(150) {
-                    report(file_downloaded);
-                    last = std::time::Instant::now();
-                }
-            }
-            if declared_bytes.is_some_and(|len| len != file_downloaded) {
-                return Err("The response ended before the file was downloaded.".into());
-            }
-            report(file_downloaded);
-            Ok(())
-        }.await;
-        drop(file);
-        if result.is_err() {
-            let _ = std::fs::remove_file(output_path);
-        }
-        result
     }
 
     /// Recursively set executable permissions on game binaries and scripts (Unix only).
@@ -803,7 +699,6 @@ impl S2AppProfile {
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
             if name == "savage2" || name == "savage2.x86_64" || name == "s2-update"
-                || name == "savage2_update" || name == "savage2_update.bin"
                 || name.ends_with(".sh")
                 || name.ends_with(".so")
             {
@@ -1087,6 +982,7 @@ impl AppProfile for S2AppProfile {
             }
         }
 
+        inventory::validate_update_paths(&manifest)?;
         // A sealed publication promises that every manifest entry is available.
         let pinned = manifest_url.contains("/releases/");
 
@@ -1118,9 +1014,9 @@ impl AppProfile for S2AppProfile {
 
         // If nothing needs downloading, we're already up to date
         if to_download.is_empty() {
+            #[cfg(target_os="linux")]
+            updater_permissions::repair(&game_folder,&manifest,&[])?;
             Self::save_inventory(&game_folder, &manifest_text)?;
-            #[cfg(unix)]
-            Self::set_executable_recursive(&game_folder);
             return Ok(PatchResult::default());
         }
 
@@ -1155,111 +1051,62 @@ impl AppProfile for S2AppProfile {
             }
         }
         total_download_size = total_download_size.checked_add(downloaded).ok_or("Invalid download size")?;
-        if archive_plan.is_some() {
-            // Download the other files first, then the missing archive ranges,
-            // then rebuild locally. Do not alternate network and disk-only work.
-            to_download.sort_by_key(|(name, _)| name == "game/resources0.s2z");
-        }
         let file_count = to_download.len() as u64;
+        // The existing archive plan must be applied last, alone, after other
+        // downloads are committed. All actual metadata bytes seed the same counters.
+        let archive = if archive_plan.is_some() {
+            to_download.iter().position(|(name,_)|name=="game/resources0.s2z")
+                .map(|idx|to_download.remove(idx))
+        } else { None };
+        let patch = patch::Patch { client:&client, game_folder:&game_folder, base_url:&base_url,
+            manifest:&manifest, pinned, cancel:cancel_token };
+        let report=|current,total| {
+            let _=app.emit_all("progress_info",ProgressPayload{
+                state:"downloading".into(),current,total:if current<=total{total}else{0},
+            });
+        };
+        let progress=patch::Progress::new(&report,downloaded,total_download_size);
+        let PatchResult{mut repaired,mut skipped}=patch.download(to_download,&progress).await?;
+        (downloaded,total_download_size)=progress.finish();
 
-        let mut repaired: Vec<String> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
-
-        for (file_index, (rel_path, file_size)) in to_download.iter().enumerate() {
-            if cancel_token.is_cancelled() {
-                return Err("CANCELLED".into());
-            }
-
-            let file_url = format!("{}{}", base_url, rel_path.replace('\\', "/"));
-            let target_path = inventory::file(&game_folder, rel_path)?;
-            let temp_file = Self::stage_patch(&target_path)?;
+        if let (Some((rel_path,file_size)),Some(plan))=(archive,archive_plan) {
+            if cancel_token.is_cancelled(){return Err("CANCELLED".into());}
+            let target_path=inventory::file(&game_folder,&rel_path)?;
+            let temp_file=Self::stage_patch(&target_path)?;
             #[cfg(windows)]
-            if let Some(parent) = target_path.parent() { check_space(parent, *file_size)?; }
-
-            let expected_hash = &manifest.files[rel_path].sha256;
-            let mut verified_delta = false;
-            if rel_path == "game/resources0.s2z" {
-                if let Some(plan) = archive_plan.take() {
-                    let planned = plan.network_bytes();
-                    let before = downloaded;
-                    let result = plan.apply(&temp_file, expected_hash, cancel_token, &mut downloaded,
-                        |current| {
-                            let _ = app.emit_all("progress_info", ProgressPayload {
-                                state: "downloading".into(), current,
-                                total: if current <= total_download_size { total_download_size } else { 0 },
-                            });
-                        },
-                        |step, current, total, received| {
-                            let _ = app.emit_all("progress_info", update_progress::Event::stable_archive_work(
-                                step, current, total, received, file_index as u64 + 1, file_count));
-                        }).await;
-                    match result {
-                        Ok(()) => verified_delta = true,
-                        Err(e) if e == "CANCELLED" => return Err(e),
-                        Err(e) => {
-                            // Preserve actual transferred bytes and add the full
-                            // archive fallback to the denominator exactly once.
-                            // The failed stage is never persisted.
-                            eprintln!("[patch_update] Archive reconstruction failed, downloading full file: {e}");
-                            total_download_size = stable_archive::fallback_total(total_download_size,
-                                planned, before, downloaded, *file_size)?;
-                        }
-                    }
-                }
-            }
-            if !verified_delta {
-                // Download with streaming progress — skip gracefully if the file
-                // is listed in the manifest but missing/inaccessible on the server.
-                let download_result = Self::download_file_with_progress(
-                    app,
-                    &client,
-                    &file_url,
-                    &temp_file,
-                    downloaded,
-                    total_download_size,
-                    cancel_token,
-                ).await;
-
-                match download_result {
-                    Ok(()) => {}
-                    Err(e) if e == "CANCELLED" => return Err(e),
-                    Err(e) if !pinned && e.starts_with("FILE_UNAVAILABLE:") => {
-                        eprintln!("[patch_update] Skipping `{}` — file not available on server ({})",
-                            rel_path, e);
-                        skipped.push(rel_path.clone());
-                        downloaded += file_size;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-
-                // Verify the hash of the downloaded file
-                let actual_hash = Self::sha256_file(&temp_file)?;
-                if &actual_hash != expected_hash {
-                    let _ = std::fs::remove_file(&temp_file);
-                    if pinned {
-                        return Err(format!("Snapshot file failed SHA-256 verification: {}", rel_path));
-                    }
-                    // Hash mismatch — the server copy may be stale/corrupt.
-                    // Skip rather than aborting the entire update.
-                    eprintln!(
-                        "[patch_update] Hash mismatch for `{}` (expected {}, got {}). Skipping.",
-                        rel_path, expected_hash, actual_hash
-                    );
-                    skipped.push(rel_path.clone());
-                    downloaded += file_size;
-                    continue;
-                }
-
-            }
-
-            if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
-            Self::commit_patch(temp_file, &target_path)?;
-
-            repaired.push(rel_path.clone());
-            if !verified_delta { downloaded += file_size; }
+            if let Some(parent)=target_path.parent(){check_space(parent,file_size)?;}
+            let expected_hash=&manifest.files[&rel_path].sha256;
+            let planned=plan.network_bytes();
+            let before=downloaded;
+            let result=plan.apply(&temp_file,expected_hash,cancel_token,&mut downloaded,
+                |current|report(current,total_download_size),
+                |step,current,total,received|{
+                    let _=app.emit_all("progress_info",update_progress::Event::stable_archive_work(
+                        step,current,total,received,file_count,file_count));
+                }).await;
+            let verified=match result{
+                Ok(())=>true,
+                Err(e) if e=="CANCELLED"=>return Err(e),
+                Err(e)=>{
+                    eprintln!("[patch_update] Archive reconstruction failed, downloading full file: {e}");
+                    total_download_size=stable_archive::fallback_total(total_download_size,
+                        planned,before,downloaded,file_size)?;
+                    let fallback=patch::Progress::new(&report,downloaded,total_download_size);
+                    let verified=patch.full_to_stage(&rel_path,file_size,&temp_file,&fallback).await?;
+                    fallback.finish();
+                    verified
+                },
+            };
+            if verified{
+                if cancel_token.is_cancelled(){return Err("CANCELLED".into());}
+                let target_path=inventory::file(&game_folder,&rel_path)?;
+                Self::commit_patch(temp_file,&target_path)?;
+                repaired.push(rel_path);
+            }else{skipped.push(rel_path);}
         }
 
+        repaired.sort();
+        skipped.sort();
         if !skipped.is_empty() {
             eprintln!(
                 "[patch_update] Completed with {} file(s) skipped: {}",
@@ -1268,6 +1115,8 @@ impl AppProfile for S2AppProfile {
             );
         }
 
+        #[cfg(target_os="linux")]
+        updater_permissions::repair(&game_folder,&manifest,&skipped)?;
         if skipped.is_empty() {
             Self::save_inventory(&game_folder, &manifest_text)?;
         }
@@ -1340,6 +1189,8 @@ impl AppProfile for S2AppProfile {
             }
         }
 
+        #[cfg(target_os="linux")]
+        if updater_permissions::needs_repair(&game_folder,&manifest)? {return Ok(true);}
         Ok(false)
     }
 
@@ -1358,13 +1209,7 @@ impl AppProfile for S2AppProfile {
     fn is_vcredist_installed(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            let x64 = Self::query_vc_runtime("x64");
-            let any_registered = x64.is_some() || Self::query_vc_runtime("x86").is_some();
-            return vcredist_is_current(
-                self.shipped_vcredist_x64(),
-                x64.as_deref().and_then(parse_vc_runtime),
-                any_registered,
-            );
+            return vcredist::current(self.has_x64_package(),vcredist::query("x64"),vcredist::query("x86"));
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1440,6 +1285,7 @@ impl AppProfile for S2AppProfile {
 
             // ── VC++ Redistributable (2015–2022) ────────────────────────────
             let mut vcredist_declined = false;
+            let mut x64_attempted = false;
             if !self.is_vcredist_installed() {
                 // Support both common redistributable filenames
                 let vcredist_x64 = install_folder.join("VC_redist.x64.exe");
@@ -1457,11 +1303,18 @@ impl AppProfile for S2AppProfile {
                         .to_string_lossy()
                         .to_string();
                     self.log_message(&format!("Installing VC++ Redistributable ({})...", name));
-                    if let Some(version) = self.shipped_vcredist_x64() {
-                        let _ = fs::write(self.vcredist_marker(version), "");
-                    }
-                    match self.run_installer_with_elevation(&installer, VCREDIST_ARGS).await {
+                    let result = if installer == install_folder.join("VC_redist.x64.exe") {
+                        x64_attempted=true;
+                        // Full install is an explicit repair, but uses the same verified payload.
+                        let profile=Self {beta:self.beta,root_folder:self.root_folder.clone(),temp_folder:self.temp_folder.clone()};
+                        tauri::async_runtime::spawn_blocking(move||profile.repair_vcredist_x64(true))
+                            .await.map_err(|e|format!("Runtime task join error: {e}"))?
+                    } else {
+                        self.run_installer_with_elevation(&installer,VCREDIST_ARGS).await
+                    };
+                    match result {
                         Ok(_) => self.log_message("VC++ Redistributable installation successful."),
+                        Err(e) if e==vcredist::RESTART_REQUIRED => self.log_message(&e),
                         Err(e) => {
                             vcredist_declined = e == INSTALL_DECLINED;
                             self.log_message(&format!("VC++ Redistributable installation failed: {}", e));
@@ -1521,7 +1374,7 @@ impl AppProfile for S2AppProfile {
                 }
             }
 
-            if !vcredist_declined && !self.is_vcredist_installed() {
+            if !vcredist_declined && !x64_attempted && !self.is_vcredist_installed() {
                 self.log_message("VC++ Redistributable was not detected after installation — retrying...");
                 let vcredist_x64 = install_folder.join("VC_redist.x64.exe");
                 let vcredist_x86_new = install_folder.join("VC_redist.x86.exe");
@@ -1533,7 +1386,12 @@ impl AppProfile for S2AppProfile {
                     else { None };
 
                 if let Some(installer) = vcredist {
-                    let _ = self.run_installer_with_elevation(&installer, VCREDIST_ARGS).await;
+                    if installer == install_folder.join("VC_redist.x64.exe") {
+                        let profile=Self {beta:self.beta,root_folder:self.root_folder.clone(),temp_folder:self.temp_folder.clone()};
+                        let _=tauri::async_runtime::spawn_blocking(move||profile.repair_vcredist_x64(true)).await;
+                    }else{
+                        let _=self.run_installer_with_elevation(&installer,VCREDIST_ARGS).await;
+                    }
                 }
 
                 if self.is_vcredist_installed() {
@@ -1913,22 +1771,6 @@ mod beta_recovery_tests {
         assert_eq!(fs::read(&target).unwrap(), b"replacement");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn replaced_updater_files_are_executable_again() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["savage2_update", "savage2_update.bin", "license.txt"] {
-            let target = dir.path().join(name);
-            S2AppProfile::commit_patch(S2AppProfile::stage_patch(&target).unwrap(), &target).unwrap();
-        }
-        S2AppProfile::set_executable_recursive(dir.path());
-        let executable = |name| fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o111 != 0;
-        assert!(executable("savage2_update"));
-        assert!(executable("savage2_update.bin"));
-        assert!(!executable("license.txt"));
-    }
-
     #[test]
     fn unrelated_manifest_does_not_mark_a_folder_as_installed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1958,63 +1800,5 @@ mod beta_recovery_tests {
         assert_eq!(profile.find_game_folder(), game);
         profile.beta = false;
         assert!(!profile.exists());
-    }
-}
-
-#[cfg(test)]
-mod vcredist_tests {
-    use super::*;
-
-    const SHIPPED: Option<VcVersion> = Some([14, 42, 34438]);
-
-    fn reg_output(installed: &str, minor: &str, build: &str) -> String {
-        format!("\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64\r\n\
-            \x20   Version    REG_SZ    v14.28.29914.00\r\n    Installed    REG_DWORD    {installed}\r\n\
-            \x20   Major    REG_DWORD    0xe\r\n    Minor    REG_DWORD    {minor}\r\n\
-            \x20   Bld    REG_DWORD    {build}\r\n    Rbld    REG_DWORD    0x0\r\n\r\n")
-    }
-
-    #[test]
-    fn x64_runtime_must_be_at_least_the_shipped_version() {
-        assert!(!vcredist_is_current(SHIPPED, None, false), "missing");
-        assert!(!vcredist_is_current(SHIPPED, None, true), "x86 only");
-        assert!(!vcredist_is_current(SHIPPED, Some([14, 28, 29914]), true), "older");
-        assert!(!vcredist_is_current(SHIPPED, Some([14, 42, 34433]), true), "older build");
-        assert!(vcredist_is_current(SHIPPED, SHIPPED, true), "equal");
-        assert!(vcredist_is_current(SHIPPED, Some([14, 44, 1]), true), "newer");
-    }
-
-    #[test]
-    fn without_a_shipped_x64_version_any_runtime_counts() {
-        assert!(vcredist_is_current(None, None, true));
-        assert!(vcredist_is_current(None, Some([14, 28, 29914]), true));
-        assert!(!vcredist_is_current(None, None, false));
-    }
-
-    #[test]
-    fn versions_are_read_from_the_registry_and_the_file() {
-        assert_eq!(parse_vc_runtime(&reg_output("0x1", "0x1c", "0x74da")), Some([14, 28, 29914]));
-        assert_eq!(parse_vc_runtime(&reg_output("0x0", "0x1c", "0x74da")), None);
-        assert_eq!(parse_vc_runtime(&reg_output("0x1", "0x1c", "oops")), None);
-        assert_eq!(parse_vc_runtime(""), None);
-        assert_eq!(parse_file_version("14.42.34438.0"), SHIPPED);
-        assert_eq!(parse_file_version("14.42"), None);
-        assert_eq!(parse_file_version("14.x.34438.0"), None);
-    }
-
-    /// Read only: prints what this PC has registered.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires an installed x64 VC++ runtime; S2_QA_GAME_DIR may name a game folder"]
-    fn registered_runtime_on_this_pc() {
-        let output = S2AppProfile::query_vc_runtime("x64").expect("x64 runtime key");
-        let installed = parse_vc_runtime(&output).expect("readable version");
-        println!("installed x64: {installed:?}");
-        if let Some(dir) = std::env::var_os("S2_QA_GAME_DIR") {
-            let profile = S2AppProfile { beta: false, root_folder: dir.into(), temp_folder: PathBuf::new() };
-            let shipped = profile.shipped_vcredist_x64().expect("shipped version");
-            println!("shipped x64: {shipped:?}, current: {}", profile.is_vcredist_installed());
-            assert_eq!(profile.is_vcredist_installed(), installed >= shipped);
-        }
     }
 }

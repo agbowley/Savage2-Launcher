@@ -8,6 +8,11 @@ use crate::utils::CancelToken;
 pub mod s2;
 mod inventory;
 mod stable_archive;
+mod patch;
+#[cfg(target_os="linux")]
+mod updater_permissions;
+#[cfg(any(windows,test))]
+mod vcredist;
 #[cfg(target_os = "linux")]
 mod linux_recovery;
 pub mod beta;

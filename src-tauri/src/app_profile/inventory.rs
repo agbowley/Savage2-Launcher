@@ -65,6 +65,37 @@ pub fn file(root: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Parallel updates may not have multiple logical owners of one path, including
+/// shared case-folded prefixes on Windows/macOS, or a file used as a directory.
+pub(super) fn validate_update_paths(manifest:&Manifest)->Result<(),String>{
+    validate_paths(manifest, cfg!(any(windows,target_os="macos")))
+}
+/// Volumes mounted on Linux may themselves be case-insensitive. Preserve
+/// their prior sequential semantics rather than race ambiguous destinations.
+pub(super) fn parallel_safe(manifest:&Manifest)->bool{
+    validate_paths(manifest,true).is_ok()
+}
+fn validate_paths(manifest:&Manifest, fold:bool)->Result<(),String>{
+    use std::collections::BTreeMap;
+    let mut paths:BTreeMap<String,(String,bool)>=BTreeMap::new();
+    for name in manifest.files.keys(){
+        let components:Vec<_>=name.split('/').collect();
+        let mut exact=String::new();
+        for (i,part) in components.iter().enumerate(){
+            if i!=0{exact.push('/');}
+            exact.push_str(part);
+            let key=if fold{exact.to_lowercase()}else{exact.clone()};
+            let file=i+1==components.len();
+            if let Some((previous,was_file))=paths.get(&key){
+                if previous!=&exact || file || *was_file{
+                    return Err(format!("Conflicting manifest destinations: {previous} and {exact}"));
+                }
+            }else{paths.insert(key,(exact.clone(),file));}
+        }
+    }
+    Ok(())
+}
+
 pub fn remove(root: &Path, manifest: &Manifest, beta: bool, autoexec: &str) -> Result<(), String> {
     let mut names: Vec<&str> = Vec::new();
     for name in manifest.files.keys() {
@@ -144,6 +175,16 @@ mod tests {
 
     // Optional compatibility check against locally cached release manifests.
     // Only probe paths in fresh temporary folders, never an actual installation.
+    #[test]
+    fn rejects_parallel_path_aliases_and_file_directory_conflicts(){
+        for names in [["game/a","game/A"],["Game/a","game/b"],["game/a","game/a/b"]]{
+            assert!(validate_paths(&inventory(&names),true).is_err());
+        }
+        assert!(validate_paths(&inventory(&["game/a","game/b"]),true).is_ok());
+        assert!(!parallel_safe(&inventory(&["Game/a","game/b"])));
+        assert!(parallel_safe(&inventory(&["game/a","game/b"])));
+    }
+
     #[test]
     #[ignore = "requires S2_QA_MANIFEST_DIR with latest, beta and legacy JSON files"]
     fn published_windows_inventories() {

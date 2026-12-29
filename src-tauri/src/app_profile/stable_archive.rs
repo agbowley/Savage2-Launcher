@@ -388,13 +388,21 @@ mod tests {
     // 7 duplicate Content-Range; 8 wrong Content-Length.
     // In every mode the recorded request is read-only.
     fn reply(mut sock:TcpStream, raw:&[u8], mode:u8, records:&Mutex<Vec<(u64,u64,bool)>>){
-        let mut input=BufReader::new(sock.try_clone().unwrap());
-        let mut line=String::new();input.read_line(&mut line).unwrap();
+        // Accepted Windows sockets inherit a nonblocking listener. Make the
+        // test connection blocking before reading its real request.
+        sock.set_nonblocking(false).unwrap();
+        let _=sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let _=sock.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+        let Ok(input_sock)=sock.try_clone() else{return;};
+        let mut input=BufReader::new(input_sock);
+        let mut line=String::new();
+        if !matches!(input.read_line(&mut line),Ok(n) if n>0){return;}
         assert!(line.starts_with("GET /fixture HTTP/"));
         let mut range=None;let mut validator=false;
         loop{
-            line.clear();input.read_line(&mut line).unwrap();
-            if line=="\r\n" || line.is_empty(){break}
+            line.clear();
+            if !matches!(input.read_line(&mut line),Ok(n) if n>0){return;}
+            if line=="\r\n"{break}
             let (k,v)=line.trim().split_once(':').unwrap();
             if k.eq_ignore_ascii_case("range"){
                 let (a,b)=v.trim().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
@@ -416,7 +424,7 @@ mod tests {
             _=>String::new(),
         };
         let hdr=format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{last}/{total}\r\nETag: {tag}\r\n{extra}Connection: close\r\n\r\n");
-        sock.write_all(hdr.as_bytes()).unwrap();
+        if sock.write_all(hdr.as_bytes()).is_err(){return;}
         let _=sock.write_all(if mode==5 {&body[..body.len()-1]} else {body});
     }
     impl Mock {
@@ -437,12 +445,17 @@ mod tests {
         }
     }
     impl Drop for Mock{
-        fn drop(&mut self){self.stop.store(true,Ordering::SeqCst);self.handle.take().unwrap().join().unwrap();}
+        fn drop(&mut self){
+            self.stop.store(true,Ordering::SeqCst);
+            if let Some(handle)=self.handle.take(){
+                if handle.join().is_err() && !thread::panicking(){panic!("Range fixture worker failed");}
+            }
+        }
     }
     fn runtime()->tokio::runtime::Runtime{
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
     }
-    fn client()->Client{Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()}
+    fn client()->Client{Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap()}
 
     #[test]
     #[ignore = "requires local exact public ZIP central-directory metadata (no archive payload)"]
@@ -568,11 +581,12 @@ mod tests {
             let (old,new)=fixture();let d=tempfile::tempdir().unwrap();let p=d.path().join("old.s2z");fs::write(&p,&old).unwrap();
             for mode in [1,2,3,4,5,6,7,8] {
                 let server=Mock::start(new.clone(),mode);let mut got=0;let cancel=CancelToken::new();
-                assert!(Plan::prepare_with_client(client(),server.url.clone(),&p,new.len() as u64,&cancel,&mut got).await.is_err());
-                if mode==2 {assert_eq!(got,EOCD as u64);}
-                else if mode==5 {assert!(got<EOCD as u64);}
-                else {assert_eq!(got,0);}
-                assert_eq!(fs::read(&p).unwrap(),old); // no mutation
+                assert!(Plan::prepare_with_client(client(),server.url.clone(),&p,new.len() as u64,&cancel,&mut got).await.is_err(),"mode {mode}");
+                if mode==2 {assert_eq!(got,EOCD as u64,"mode {mode}");}
+                else if mode==5 {assert!(got<EOCD as u64,"mode {mode}");}
+                else {assert_eq!(got,0,"mode {mode}");}
+                assert_eq!(server.requests.lock().unwrap().len(),if mode==2{2}else{1},"mode {mode}");
+                assert_eq!(fs::read(&p).unwrap(),old,"mode {mode}"); // no mutation
             }
         });
     }
@@ -593,5 +607,143 @@ mod tests {
             assert_eq!(plan.apply(&staged,&sha,&cancel,&mut got,|_|{},|_,_,_,_|{}).await.unwrap_err(),"CANCELLED");
             assert_eq!(fs::read(&source).unwrap(),old);assert_eq!(fs::read(&staged).unwrap(),b"preimage");
         });
+    }
+
+    fn full_mock(mut files:HashMap<String,Vec<u8>>,cancel:Option<CancelToken>)->(String,thread::JoinHandle<()>){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base=format!("http://{}/files/",listener.local_addr().unwrap());
+        let worker=thread::spawn(move||{
+            while !files.is_empty(){
+                let start=std::time::Instant::now();
+                let mut conn=loop{
+                    match listener.accept(){
+                        Ok((s,_))=>break s,
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && start.elapsed()<Duration::from_secs(4)
+                            =>thread::sleep(Duration::from_millis(2)),
+                        Err(e)=>panic!("Full-file mock did not receive its expected request: {e}"),
+                    }
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                conn.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader=BufReader::new(conn.try_clone().unwrap());
+                let mut line=String::new();reader.read_line(&mut line).unwrap();
+                let name=line.split_whitespace().nth(1).unwrap().strip_prefix("/files/").unwrap();
+                let body=files.remove(name).expect("unique expected whole-file request");
+                while {line.clear();reader.read_line(&mut line).unwrap()>0 && line!="\r\n"}{}
+                write!(conn,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                if let Some(cancel)=&cancel{
+                    let _=conn.write_all(&body[..body.len().min(1024)]);
+                    cancel.cancel();
+                    return;
+                }
+                conn.write_all(&body).unwrap();
+            }
+        });
+        (base,worker)
+    }
+
+    #[test]
+    fn parallel_file_progress_feeds_real_archive_reuse_and_full_fallback(){
+        use crate::app_profile::{patch::{Patch,Progress},s2::S2AppProfile,Manifest,ManifestFile};
+        for (corrupt,cancel_full) in [(false,false),(true,false),(true,true)]{
+            runtime().block_on(async{
+                let (mut old,new)=fixture();
+                if corrupt {
+                    let first=parse(&old)[0].clone();
+                    old[(first.offset+first.header_size()) as usize]^=1;
+                }
+                let dir=tempfile::tempdir().unwrap();
+                let root=dir.path();
+                fs::create_dir(root.join("game")).unwrap();
+                let source=root.join("game/resources0.s2z");
+                fs::write(&source,&old).unwrap();
+                let server=Mock::start(new.clone(),0);
+                let c=client();let cancel=CancelToken::new();let mut received=0;
+                let plan=Plan::prepare_with_client(c.clone(),server.url.clone(),&source,new.len() as u64,&cancel,&mut received).await.unwrap();
+                let planned=plan.network_bytes();
+                let small=b"small ordinary file".to_vec();
+                let small2=b"another ordinary file".to_vec();
+                let sha=format!("{:x}",Sha256::digest(&new));
+                let manifest=Manifest{version:"test".into(),files:[
+                    ("small.bin".into(),ManifestFile{size:small.len() as u64,sha256:format!("{:x}",Sha256::digest(&small))}),
+                    ("small2.bin".into(),ManifestFile{size:small2.len() as u64,sha256:format!("{:x}",Sha256::digest(&small2))}),
+                    ("game/resources0.s2z".into(),ManifestFile{size:new.len() as u64,sha256:sha.clone()})
+                ].into_iter().collect()};
+                let (base,ordinary)=full_mock([("small.bin".into(),small.clone()),("small2.bin".into(),small2.clone())].into_iter().collect(),None);
+                let progress_log=Mutex::new(Vec::new());
+                let report=|got,total|progress_log.lock().unwrap().push((got,total));
+                let ordinary_size=(small.len()+small2.len()) as u64;
+                let total=received+planned+ordinary_size;
+                let progress=Progress::new(&report,received,total);
+                let patch=Patch{client:&c,game_folder:root,base_url:&base,manifest:&manifest,pinned:true,cancel:&cancel};
+                let mut result=patch.download(vec![("small.bin".into(),small.len() as u64),("small2.bin".into(),small2.len() as u64)],&progress).await.unwrap();
+                result.repaired.sort();
+                assert_eq!(result.repaired,["small.bin","small2.bin"]);
+                ordinary.join().unwrap();
+                let (mut got,total)=progress.finish();
+                assert_eq!(got,received+ordinary_size);
+                let before=got;
+                let temp=S2AppProfile::stage_patch(&source).unwrap();
+                let delta=plan.apply(&temp,&sha,&cancel,&mut got,|n|report(n,total),|_,_,_,_|{}).await;
+                let temp=if corrupt{
+                    assert!(delta.unwrap_err().contains("SHA-256 mismatch"));
+                    assert!(planned>0);
+                    assert_eq!(got-before,planned);
+                    assert_eq!(fs::read(&source).unwrap(),old);
+                    let new_total=fallback_total(total,planned,before,got,new.len() as u64).unwrap();
+                    let (base,worker)=full_mock([("game/resources0.s2z".into(),new.clone())].into_iter().collect(),cancel_full.then(||cancel.clone()));
+                    let full=Patch{base_url:&base,..patch};
+                    let fallback=Progress::new(&report,got,new_total);
+                    let result=full.full_to_stage("game/resources0.s2z",new.len() as u64,&temp,&fallback).await;
+                    worker.join().unwrap();
+                    if cancel_full{
+                        assert_eq!(result.unwrap_err(),"CANCELLED");
+                        drop(temp);
+                        assert_eq!(fs::read(&source).unwrap(),old);
+                        assert_eq!(fs::read_dir(root.join("game")).unwrap().count(),1);
+                        assert_eq!(fs::read(root.join("small.bin")).unwrap(),small);
+                        assert_eq!(fs::read(root.join("small2.bin")).unwrap(),small2);
+                        // A new attempt has its own counters and reuses the already
+                        // verified small files. Only the archive remains outstanding.
+                        cancel.reset();
+                        let retry_server=Mock::start(new.clone(),0);
+                        let mut retry_got=0;
+                        let retry_plan=Plan::prepare_with_client(c.clone(),retry_server.url.clone(),&source,new.len() as u64,&cancel,&mut retry_got).await.unwrap();
+                        let retry_planned=retry_plan.network_bytes();
+                        let retry_before=retry_got;
+                        let retry_total=retry_got+retry_planned;
+                        let retry_temp=S2AppProfile::stage_patch(&source).unwrap();
+                        let retry_reports=Mutex::new(Vec::new());
+                        let retry_report=|n,t|retry_reports.lock().unwrap().push((n,t));
+                        assert!(retry_plan.apply(&retry_temp,&sha,&cancel,&mut retry_got,|n|retry_report(n,retry_total),|_,_,_,_|{}).await.unwrap_err().contains("SHA-256 mismatch"));
+                        assert_eq!(retry_got-retry_before,retry_planned);
+                        let retry_total=fallback_total(retry_total,retry_planned,retry_before,retry_got,new.len() as u64).unwrap();
+                        let (base,worker)=full_mock([("game/resources0.s2z".into(),new.clone())].into_iter().collect(),None);
+                        let full=Patch{client:&c,game_folder:root,base_url:&base,manifest:&manifest,pinned:true,cancel:&cancel};
+                        let fallback=Progress::new(&retry_report,retry_got,retry_total);
+                        assert!(full.full_to_stage("game/resources0.s2z",new.len() as u64,&retry_temp,&fallback).await.unwrap());
+                        worker.join().unwrap();
+                        assert_eq!(fallback.finish(),(retry_total,retry_total));
+                        assert!(retry_reports.lock().unwrap().windows(2).all(|w|w[0].0<=w[1].0));
+                        retry_temp
+                    }else{
+                        assert!(result.unwrap());
+                        assert_eq!(fallback.finish(),(new_total,new_total));
+                        temp
+                    }
+                }else{
+                    assert!(delta.is_ok());
+                    assert_eq!(got,total);
+                    temp
+                };
+                S2AppProfile::commit_patch(temp,&source).unwrap();
+                assert_eq!(fs::read(&source).unwrap(),new);
+                assert_eq!(fs::read(root.join("small.bin")).unwrap(),small);
+                assert_eq!(fs::read(root.join("small2.bin")).unwrap(),small2);
+                assert!(progress_log.lock().unwrap().windows(2).all(|w|w[0].0<=w[1].0));
+            });
+        }
     }
 }
