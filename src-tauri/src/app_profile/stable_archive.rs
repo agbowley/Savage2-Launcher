@@ -5,8 +5,9 @@ use crate::utils::{download_read, CancelToken};
 use reqwest::{header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_RANGE, ETAG, IF_MATCH, RANGE}, Client, StatusCode};
 use sha2::{Digest, Sha256};
+use futures_util::StreamExt;
 use std::{collections::{HashMap, HashSet}, fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, time::{Duration, Instant}};
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, sync::Mutex, time::{Duration, Instant}};
 
 const EOCD: usize = 22;
 const LOCAL: usize = 30;
@@ -15,6 +16,7 @@ const MAX_CENTRAL: u64 = 8 << 20;
 const MAX_RECORD: u64 = 8 << 20;
 const MAX_MISSING: u64 = 64 << 20;
 const MAX_REQUESTS: usize = 512;
+const RANGES_AT_ONCE: usize = 4;
 // Batch adjacent source reads and output writes while keeping only bounded memory.
 // The 256 KiB copy chunks still provide cancellation and local progress points.
 const COPY_BUFFER: usize = 4 << 20;
@@ -157,18 +159,20 @@ fn regular_file(path: &Path) -> ResultT<File> {
     }
     Ok(file)
 }
-fn local_records(file: &mut File) -> ResultT<Vec<Record>> {
+fn local_records(file: &mut File) -> ResultT<(Vec<Record>,Vec<u8>,Vec<u8>)> {
     let total=io(file.metadata())?.len();
     check(total>=EOCD as u64, "local archive too small")?;
     let end=read_at(file,total-EOCD as u64,EOCD)?;
     let spec=tail(&end,total)?;
-    directory(&read_at(file,spec.start,spec.size as usize)?,&spec)
+    let central=read_at(file,spec.start,spec.size as usize)?;
+    Ok((directory(&central,&spec)?,central,end))
 }
 
+#[derive(Clone)]
 struct RangeReader { client: Client, url: String, total: u64, etag: Option<reqwest::header::HeaderValue> }
 impl RangeReader {
     async fn get(&mut self, start:u64, len:u64, cancel:&CancelToken,
-        received:&mut u64, report:&mut impl FnMut(u64)) -> ResultT<Vec<u8>> {
+        received:&mut u64, report:&mut impl FnMut(u64)->ResultT<()>) -> ResultT<Vec<u8>> {
         cancelled(cancel)?;
         let end=start.checked_add(len).ok_or_else(||invalid("range overflow"))?;
         check(len>0 && len<=MAX_RECORD && end<=self.total, "range bounds")?;
@@ -196,7 +200,7 @@ impl RangeReader {
         let mut data=Vec::with_capacity(len as usize);
         while let Some(chunk)=download_read(Some(cancel),resp.chunk()).await? {
             *received=received.checked_add(chunk.len() as u64).ok_or_else(||invalid("received overflow"))?;
-            report(*received);
+            report(*received)?;
             check(data.len().checked_add(chunk.len()).is_some_and(|n|n as u64<=len),"oversized range body")?;
             data.extend_from_slice(&chunk);
         }
@@ -227,14 +231,23 @@ impl Plan {
 
     async fn prepare_with_client(client:Client,url:String,path:&Path,total:u64,cancel:&CancelToken,
         received:&mut u64) -> ResultT<Self> {
+        let started=Instant::now();
+        let before=*received;
         let mut local=regular_file(path)?;
-        let old=local_records(&mut local)?;
+        let local_bytes=io(local.metadata())?.len();
+        let (old,old_central,old_end)=local_records(&mut local)?;
         check(total>=EOCD as u64 && total<u64::from(u32::MAX),"target size")?;
         let mut remote=RangeReader{client,url,total,etag:None};
-        let end=remote.get(total-EOCD as u64,EOCD as u64,cancel,received,&mut |_|{}).await?;
+        let end=remote.get(total-EOCD as u64,EOCD as u64,cancel,received,&mut |_|Ok(())).await?;
         let spec=tail(&end,total)?;
-        let central=remote.get(spec.start,spec.size,cancel,received,&mut |_|{}).await?;
+        let central=remote.get(spec.start,spec.size,cancel,received,&mut |_|Ok(())).await?;
         let records=directory(&central,&spec)?;
+        // Called only for a file already proved different by size or SHA.
+        // The same size and byte-identical directory and ending mean reuse
+        // would just reproduce the same damaged/noncanonical local payload.
+        // Repair it directly rather than guaranteeing a late full fallback.
+        check(local_bytes!=total || old_central!=central || old_end!=end,
+            "identical archive layout but local file needs repair")?;
         let lookup:HashMap<&[u8],&Record>=old.iter().map(|r|(r.name.as_slice(),r)).collect();
         let mut reuse=Vec::with_capacity(records.len());
         let mut missing=0u64; let mut requests=0usize;
@@ -253,6 +266,8 @@ impl Plan {
         }
         check(missing.checked_add(central.len() as u64+EOCD as u64).is_some_and(|x|x<total),
             "no transfer saving")?;
+        log::info!("[archive_delta] planned local_bytes={} target_bytes={} reused_records={} missing_records={} metadata_bytes={} planned_range_bytes={} elapsed_ms={}",
+            local_bytes,total,records.len()-requests,requests,*received-before,missing,started.elapsed().as_millis());
         Ok(Self{remote,local,records,reuse,central,end,missing})
     }
     pub(super) async fn prepare(manifest:&str,rel_path:&str,path:&Path,total:u64,cancel:&CancelToken,
@@ -267,17 +282,60 @@ impl Plan {
     /// Download missing records first. Local rebuilding then does no network
     /// transfer; counters stay cumulative and never claim disk bytes as network bytes.
     pub(super) async fn apply(mut self, staged:&Path, expected_sha256:&str, cancel:&CancelToken,
-        received:&mut u64, mut transfer:impl FnMut(u64),
+        received:&mut u64, mut transfer:impl FnMut(u64)+Send,
         mut local_work:impl FnMut(&'static str,u64,u64,u64))->ResultT<()>{
+        let fetch_started=Instant::now();
+        let before=*received;
+        // Both metadata GETs have already established this exact strong ETag.
+        // Each request inherits it; no worker can choose a new representation.
+        check(self.remote.etag.is_some(),"missing range validator")?;
+        let progress=Mutex::new((*received,&mut transfer));
         let mut bodies=HashMap::new();
-        for (r,prior) in self.records.iter().zip(&self.reuse) {
-            if prior.is_none() {
-                let data=self.remote.get(r.offset,r.len(),cancel,received,&mut transfer).await?;
-                r.header(&data[..r.header_size() as usize])?;
-                bodies.insert(r.offset,data);
+        let outcome:ResultT<()>={
+            let missing=self.records.iter().zip(&self.reuse)
+                .filter_map(|(r,prior)| prior.is_none().then_some(r));
+            let mut running=futures_util::stream::iter(missing).map(|r|{
+                let mut remote=self.remote.clone();
+                let progress=&progress;
+                async move {
+                    let mut wire_bytes=0u64;
+                    let mut reported=0u64;
+                    let data=remote.get(r.offset,r.len(),cancel,&mut wire_bytes,&mut |now|{
+                        // Each request reports its own count; aggregate only its
+                        // newly received bytes, in actual completion/chunk order.
+                        let increment=now.checked_sub(reported).ok_or_else(||invalid("range progress regressed"))?;
+                        reported=now;
+                        let mut p=progress.lock().map_err(|_|invalid("range progress unavailable"))?;
+                        let next=p.0.checked_add(increment).ok_or_else(||invalid("received overflow"))?;
+                        p.0=next;
+                        (p.1)(next);
+                        Ok(())
+                    }).await?;
+                    r.header(&data[..r.header_size() as usize])?;
+                    Ok::<_,String>((r.offset,data))
+                }
+            }).buffer_unordered(RANGES_AT_ONCE);
+            // No detached tasks: returning on the first error drops all active
+            // futures. Any chunks already counted remain spent transfer bytes.
+            loop {
+                match running.next().await {
+                    Some(Ok((offset,data)))=>{bodies.insert(offset,data);},
+                    Some(Err(e))=>break Err(e),
+                    None=>break Ok(()),
+                }
             }
+        };
+        *received=progress.into_inner().map_err(|_|invalid("range progress unavailable"))?.0;
+        if let Err(e)=outcome {
+            log::warn!("[archive_delta] range fetch closed spent_bytes={} elapsed_ms={} reason={}",
+                *received-before,fetch_started.elapsed().as_millis(),e);
+            return Err(e);
         }
+        check(*received-before==self.missing,"range byte accounting")?;
+        log::info!("[archive_delta] ranges fetched records={} bytes={} elapsed_ms={}",
+            bodies.len(),*received-before,fetch_started.elapsed().as_millis());
         cancelled(cancel)?;
+        let copying_started=Instant::now();
         let file=io(OpenOptions::new().write(true).truncate(true).open(staged))?;
         let mut out=BufWriter::with_capacity(COPY_BUFFER,file);
         let mut local=BufReader::with_capacity(COPY_BUFFER,self.local);
@@ -329,6 +387,8 @@ impl Plan {
         current+=self.central.len() as u64+self.end.len() as u64;
         check(current==self.remote.total,"rebuilt archive size")?;
         local_work("rebuilding",current,self.remote.total,*received);
+        log::info!("[archive_delta] rebuilt bytes={} elapsed_ms={}",current,copying_started.elapsed().as_millis());
+        let saving_started=Instant::now();
         // Flushing an entire archive may be slow on some disks; this is disk work,
         // not downloaded bytes or a measurable percentage. Keep one durable sync.
         local_work("saving",0,0,*received);
@@ -339,9 +399,11 @@ impl Plan {
         cancelled(cancel)?;
         io(out.get_ref().sync_all())?;
         drop(out); drop(local);
+        log::info!("[archive_delta] durable save elapsed_ms={}",saving_started.elapsed().as_millis());
         cancelled(cancel)?;
 
         // Re-read the actual staged file, not just an in-memory candidate hash.
+        let verifying_started=Instant::now();
         let mut f=regular_file(staged)?;
         check(io(f.metadata())?.len()==self.remote.total,"staged size changed")?;
         let mut sha=Sha256::new(); let mut checked=0u64; last=Instant::now();
@@ -356,8 +418,10 @@ impl Plan {
                 last=Instant::now();tokio::task::yield_now().await;
             }
         }
-        check(checked==self.remote.total && hex::encode(sha.finalize())==expected_sha256,
-            "rebuilt archive SHA-256 mismatch")?;
+        let verified=checked==self.remote.total && hex::encode(sha.finalize())==expected_sha256;
+        log::info!("[archive_delta] staged verification bytes={} elapsed_ms={} exact_sha={}",
+            checked,verifying_started.elapsed().as_millis(),verified);
+        check(verified,"rebuilt archive SHA-256 mismatch")?;
         local_work("verifying",checked,self.remote.total,*received);
         cancelled(cancel)
     }
@@ -366,7 +430,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::{BufRead,BufReader}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread};
+    use std::{io::{BufRead,BufReader}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}}, thread};
 
     fn push16(v:&mut Vec<u8>,x:u16){v.extend(x.to_le_bytes())}
     fn push32(v:&mut Vec<u8>,x:u32){v.extend(x.to_le_bytes())}
@@ -485,6 +549,100 @@ mod tests {
             }
         }
     }
+    // The first missing request deliberately waits for actual client progress
+    // from another request. A serial implementation cannot pass this fixture.
+    struct ConcurrentMock {
+        url:String, stop:Arc<AtomicBool>, observed:Arc<AtomicBool>,
+        high:Arc<AtomicUsize>, handle:Option<thread::JoinHandle<()>>,
+    }
+    impl ConcurrentMock {
+        fn start(raw:Vec<u8>, missing:Vec<u64>, fault:bool)->Self {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url=format!("http://{}/fixture",listener.local_addr().unwrap());
+            let stop=Arc::new(AtomicBool::new(false));
+            let observed=Arc::new(AtomicBool::new(false));
+            let high=Arc::new(AtomicUsize::new(0));
+            let active=Arc::new(AtomicUsize::new(0));
+            let raw=Arc::new(raw);
+            let missing=Arc::new(missing);
+            let (st,ob,hi)=(stop.clone(),observed.clone(),high.clone());
+            let handle=thread::spawn(move||{
+                let mut workers=Vec::new();
+                while !st.load(Ordering::SeqCst) {
+                    match listener.accept(){
+                        Ok((mut sock,_))=>{
+                            let (raw,missing,ob,hi,active)=(raw.clone(),missing.clone(),ob.clone(),hi.clone(),active.clone());
+                            workers.push(thread::spawn(move||{
+                                sock.set_nonblocking(false).unwrap();
+                                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                                sock.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                                let mut input=BufReader::new(sock.try_clone().unwrap());
+                                let mut line=String::new();
+                                if !matches!(input.read_line(&mut line),Ok(n) if n>0){return;}
+                                assert!(line.starts_with("GET /fixture HTTP/"));
+                                let mut range=None;let mut validator=false;
+                                loop{
+                                    line.clear();
+                                    if !matches!(input.read_line(&mut line),Ok(n) if n>0){return;}
+                                    if line=="\r\n"{break;}
+                                    let (k,v)=line.trim().split_once(':').unwrap();
+                                    if k.eq_ignore_ascii_case("range"){
+                                        let(a,b)=v.trim().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                                        range=Some((a.parse::<u64>().unwrap(),b.parse::<u64>().unwrap()));
+                                    }else if k.eq_ignore_ascii_case("if-match"){validator=v.trim()=="\"fixture-v1\"";}
+                                }
+                                let (start,end)=range.unwrap();
+                                assert!(start<=end && end<raw.len() as u64);
+                                let member=missing.contains(&start);
+                                struct Active<'a>(Option<&'a AtomicUsize>);
+                                impl Drop for Active<'_>{
+                                    fn drop(&mut self){if let Some(n)=self.0{n.fetch_sub(1,Ordering::SeqCst);}}
+                                }
+                                let _active=if member{
+                                    assert!(validator);
+                                    hi.fetch_max(active.fetch_add(1,Ordering::SeqCst)+1,Ordering::SeqCst);
+                                    Active(Some(active.as_ref()))
+                                }else{Active(None)};
+                                if member && start!=missing[0] {
+                                    let waiting=Instant::now();
+                                    while hi.load(Ordering::SeqCst)<2 && waiting.elapsed()<Duration::from_secs(3){
+                                        thread::sleep(Duration::from_millis(2));
+                                    }
+                                    assert!(hi.load(Ordering::SeqCst)>=2,"expected overlapping range requests");
+                                }
+                                if member && start==missing[0] {
+                                    let waiting=Instant::now();
+                                    while !ob.load(Ordering::SeqCst) && waiting.elapsed()<Duration::from_secs(3){
+                                        thread::sleep(Duration::from_millis(2));
+                                    }
+                                    assert!(ob.load(Ordering::SeqCst),"no other range made progress");
+                                    if fault {
+                                        let _=sock.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                        return;
+                                    }
+                                }
+                                let body=&raw[start as usize..=end as usize];
+                                let hdr=format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n",raw.len(),body.len());
+                                if sock.write_all(hdr.as_bytes()).is_ok(){let _=sock.write_all(body);}
+                            }));
+                        }
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(2)),
+                        Err(e)=>panic!("{e}"),
+                    }
+                }
+                for w in workers { if w.join().is_err()&&!thread::panicking(){panic!("Concurrent fixture worker failed");} }
+            });
+            Self{url,stop,observed,high,handle:Some(handle)}
+        }
+    }
+    impl Drop for ConcurrentMock {
+        fn drop(&mut self){
+            self.stop.store(true,Ordering::SeqCst);
+            if let Some(h)=self.handle.take(){if h.join().is_err()&&!thread::panicking(){panic!("Concurrent fixture failed");}}
+        }
+    }
+
     fn runtime()->tokio::runtime::Runtime{
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
     }
@@ -640,6 +798,70 @@ mod tests {
             assert_eq!(plan.apply(&staged,&sha,&cancel,&mut got,|_|{},|_,_,_,_|{}).await.unwrap_err(),"CANCELLED");
             assert_eq!(fs::read(&source).unwrap(),old);assert_eq!(fs::read(&staged).unwrap(),b"preimage");
         });
+    }
+
+    #[test]
+    fn same_layout_corruption_goes_directly_to_full_repair() {
+        runtime().block_on(async{
+            let (_,new)=fixture();let records=parse(&new);
+            let mut damaged=new.clone();
+            let first=records.iter().find(|r|r.compressed>0).unwrap();
+            damaged[(first.offset+first.header_size()) as usize]^=1;
+            let dir=tempfile::tempdir().unwrap();let source=dir.path().join("old.s2z");
+            fs::write(&source,&damaged).unwrap();
+            let server=Mock::start(new.clone(),0);let cancel=CancelToken::new();let mut got=0;
+            let error=Plan::prepare_with_client(client(),server.url.clone(),&source,new.len() as u64,&cancel,&mut got).await.err().unwrap();
+            assert!(error.contains("identical archive layout but local file needs repair"),"{error}");
+            let tail=tail(&new[new.len()-EOCD..],new.len() as u64).unwrap();
+            assert_eq!(got,tail.size+EOCD as u64);
+            assert_eq!(server.requests.lock().unwrap().len(),2); // no member GETs
+            assert_eq!(fs::read(&source).unwrap(),damaged);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(),1);
+        });
+    }
+
+    #[test]
+    fn parallel_ranges_complete_out_of_order_and_keep_actual_error_and_cancel_bytes() {
+        for (fault,cancel_first) in [(false,false),(true,false),(false,true)] {
+            runtime().block_on(async{
+                let (old,new)=fixture();
+                let old_records=parse(&old);
+                let missing:Vec<_>=parse(&new).into_iter().filter(|r|!old_records.iter().any(|p|r.matches(p))).map(|r|r.offset).collect();
+                assert_eq!(missing.len(),3);
+                let server=ConcurrentMock::start(new.clone(),missing,fault);
+                let dir=tempfile::tempdir().unwrap();let source=dir.path().join("old.s2z");
+                let staged=dir.path().join("stage.s2z");
+                fs::write(&source,&old).unwrap();fs::write(&staged,b"preimage").unwrap();
+                let sha=hex::encode(Sha256::digest(&new));let cancel=CancelToken::new();
+                let mut got=0;
+                let plan=Plan::prepare_with_client(client(),server.url.clone(),&source,new.len() as u64,&cancel,&mut got).await.unwrap();
+                let before=got;let planned=plan.network_bytes();
+                let gate=server.observed.clone();let cancel_on_progress=cancel.clone();
+                let mut reports=Vec::new();
+                let result=plan.apply(&staged,&sha,&cancel,&mut got,|current|{
+                    reports.push(current);
+                    gate.store(true,Ordering::SeqCst);
+                    if cancel_first {cancel_on_progress.cancel();}
+                },|_,_,_,_|{}).await;
+                assert!(server.high.load(Ordering::SeqCst)>=2);
+                assert!(server.high.load(Ordering::SeqCst)<=RANGES_AT_ONCE);
+                assert!(reports.windows(2).all(|w|w[0]<=w[1]));
+                assert_eq!(reports.last(),Some(&got));
+                assert!(got>before && got<=before+planned);
+                if fault || cancel_first {
+                    let error=result.unwrap_err();
+                    if cancel_first {assert_eq!(error,"CANCELLED");}
+                    else {assert!(error.contains("invalid HTTP range"),"{error}");}
+                    assert_eq!(fs::read(&staged).unwrap(),b"preimage");
+                    // Only actual observed wire bytes inflate the full fallback denominator.
+                    assert_eq!(fallback_total(before+planned,planned,before,got,new.len() as u64).unwrap(),got+new.len() as u64);
+                }else{
+                    result.unwrap();assert_eq!(got,before+planned);
+                    assert_eq!(fs::read(&staged).unwrap(),new);
+                }
+                assert_eq!(fs::read(&source).unwrap(),old);
+            });
+        }
     }
 
     #[test]

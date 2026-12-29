@@ -949,6 +949,7 @@ impl AppProfile for S2AppProfile {
         }
 
         // --- 1. Fetch the remote manifest ---
+        let patch_started=std::time::Instant::now();
         let _ = app.emit_all("progress_info", ProgressPayload {
             state: "checking".to_string(),
             current: 0,
@@ -1051,9 +1052,11 @@ impl AppProfile for S2AppProfile {
         // retain the current full-file updater. Count spent metadata even if
         // the optimization is not available.
         let mut archive_plan = None;
+        let mut archive_attempted=false;
         if !self.beta {
             if let Some((rel_path, file_size)) = to_download.iter().find(|(name, _)|
                 stable_archive::target_url(&manifest_url, name).is_some()) {
+                archive_attempted=true;
                 let local = inventory::file(&game_folder, rel_path)?;
                 match stable_archive::Plan::prepare(&manifest_url, rel_path, &local,
                     *file_size, cancel_token, &mut downloaded).await {
@@ -1063,7 +1066,7 @@ impl AppProfile for S2AppProfile {
                         archive_plan = Some(plan);
                     }
                     Err(e) if e == "CANCELLED" => return Err(e),
-                    Err(e) => eprintln!("[patch_update] Stable archive delta unavailable: {e}"),
+                    Err(e) => log::warn!("[archive_delta] planning unavailable spent_metadata_bytes={} reason={e}",downloaded),
                 }
             }
         }
@@ -1105,12 +1108,13 @@ impl AppProfile for S2AppProfile {
                 Ok(())=>true,
                 Err(e) if e=="CANCELLED"=>return Err(e),
                 Err(e)=>{
-                    eprintln!("[patch_update] Archive reconstruction failed, downloading full file: {e}");
+                    log::warn!("[archive_delta] using full fallback once reason={} planned_range_bytes={} spent_range_bytes={} full_bytes={}",
+                        e,planned,downloaded-before,file_size);
                     total_download_size=stable_archive::fallback_total(total_download_size,
                         planned,before,downloaded,file_size)?;
                     let fallback=patch::Progress::new(&report,downloaded,total_download_size);
                     let verified=patch.full_to_stage(&rel_path,file_size,&temp_file,&fallback).await?;
-                    fallback.finish();
+                    (downloaded,total_download_size)=fallback.finish();
                     verified
                 },
             };
@@ -1154,6 +1158,10 @@ impl AppProfile for S2AppProfile {
             }
         }
 
+        if archive_attempted {
+            log::info!("[archive_delta] patch completed through commit elapsed_ms={} received_bytes={} estimated_total_bytes={} repaired={} skipped={}",
+                patch_started.elapsed().as_millis(),downloaded,total_download_size,repaired.len(),skipped.len());
+        }
         Ok(PatchResult { repaired, skipped })
     }
 
