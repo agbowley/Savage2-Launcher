@@ -47,6 +47,20 @@ impl Event {
         }
     }
 
+    // Stable ZIP reconstruction uses the same truthful local-work display.
+    // Do not treat bytes copied from the existing archive as network transfer.
+    pub(super) fn stable_archive_work(step: &'static str, current: u64, total: u64,
+        received: u64, index: u64, count: u64) -> Self {
+        Self {
+            file_name: "resources0.s2z".into(),
+            file_index: index,
+            file_count: count,
+            downloaded_bytes: received,
+            can_cancel: true,
+            ..Self::local(step, current, total)
+        }
+    }
+
     pub fn starting() -> Self {
         Self::local("starting", 0, 0)
     }

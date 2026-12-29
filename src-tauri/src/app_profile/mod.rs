@@ -7,6 +7,7 @@ use crate::utils::CancelToken;
 // pub mod official_setlist;
 pub mod s2;
 mod inventory;
+mod stable_archive;
 #[cfg(target_os = "linux")]
 mod linux_recovery;
 pub mod beta;

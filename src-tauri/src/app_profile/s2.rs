@@ -1028,11 +1028,39 @@ impl AppProfile for S2AppProfile {
             .ok_or("Invalid manifest URL — cannot derive file base URL.")?;
 
         let mut downloaded: u64 = 0;
+        // The stable manifest's existing whole-file SHA remains the authority.
+        // Plan one official pinned resource ZIP from bounded ranges, otherwise
+        // retain the current full-file updater. Count spent metadata even if
+        // the optimization is not available.
+        let mut archive_plan = None;
+        if !self.beta {
+            if let Some((rel_path, file_size)) = to_download.iter().find(|(name, _)|
+                stable_archive::target_url(&manifest_url, name).is_some()) {
+                let local = inventory::file(&game_folder, rel_path)?;
+                match stable_archive::Plan::prepare(&manifest_url, rel_path, &local,
+                    *file_size, cancel_token, &mut downloaded).await {
+                    Ok(plan) => {
+                        total_download_size = total_download_size.checked_sub(*file_size)
+                            .and_then(|n| n.checked_add(plan.network_bytes())).ok_or("Invalid delta size")?;
+                        archive_plan = Some(plan);
+                    }
+                    Err(e) if e == "CANCELLED" => return Err(e),
+                    Err(e) => eprintln!("[patch_update] Stable archive delta unavailable: {e}"),
+                }
+            }
+        }
+        total_download_size = total_download_size.checked_add(downloaded).ok_or("Invalid download size")?;
+        if archive_plan.is_some() {
+            // Download the other files first, then the missing archive ranges,
+            // then rebuild locally. Do not alternate network and disk-only work.
+            to_download.sort_by_key(|(name, _)| name == "game/resources0.s2z");
+        }
+        let file_count = to_download.len() as u64;
 
         let mut repaired: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
 
-        for (rel_path, file_size) in &to_download {
+        for (file_index, (rel_path, file_size)) in to_download.iter().enumerate() {
             if cancel_token.is_cancelled() {
                 return Err("CANCELLED".into());
             }
@@ -1043,55 +1071,88 @@ impl AppProfile for S2AppProfile {
             #[cfg(windows)]
             if let Some(parent) = target_path.parent() { check_space(parent, *file_size)?; }
 
-            // Download with streaming progress — skip gracefully if the file
-            // is listed in the manifest but missing/inaccessible on the server.
-            let download_result = Self::download_file_with_progress(
-                app,
-                &client,
-                &file_url,
-                &temp_file,
-                downloaded,
-                total_download_size,
-                cancel_token,
-            ).await;
+            let expected_hash = &manifest.files[rel_path].sha256;
+            let mut verified_delta = false;
+            if rel_path == "game/resources0.s2z" {
+                if let Some(plan) = archive_plan.take() {
+                    let planned = plan.network_bytes();
+                    let before = downloaded;
+                    let result = plan.apply(&temp_file, expected_hash, cancel_token, &mut downloaded,
+                        |current| {
+                            let _ = app.emit_all("progress_info", ProgressPayload {
+                                state: "downloading".into(), current,
+                                total: if current <= total_download_size { total_download_size } else { 0 },
+                            });
+                        },
+                        |step, current, total, received| {
+                            let _ = app.emit_all("progress_info", update_progress::Event::stable_archive_work(
+                                step, current, total, received, file_index as u64 + 1, file_count));
+                        }).await;
+                    match result {
+                        Ok(()) => verified_delta = true,
+                        Err(e) if e == "CANCELLED" => return Err(e),
+                        Err(e) => {
+                            // Preserve actual transferred bytes and add the full
+                            // archive fallback to the denominator exactly once.
+                            // The failed stage is never persisted.
+                            eprintln!("[patch_update] Archive reconstruction failed, downloading full file: {e}");
+                            total_download_size = stable_archive::fallback_total(total_download_size,
+                                planned, before, downloaded, *file_size)?;
+                        }
+                    }
+                }
+            }
+            if !verified_delta {
+                // Download with streaming progress — skip gracefully if the file
+                // is listed in the manifest but missing/inaccessible on the server.
+                let download_result = Self::download_file_with_progress(
+                    app,
+                    &client,
+                    &file_url,
+                    &temp_file,
+                    downloaded,
+                    total_download_size,
+                    cancel_token,
+                ).await;
 
-            match download_result {
-                Ok(()) => {}
-                Err(e) if e == "CANCELLED" => return Err(e),
-                Err(e) if !pinned && e.starts_with("FILE_UNAVAILABLE:") => {
-                    eprintln!("[patch_update] Skipping `{}` — file not available on server ({})",
-                        rel_path, e);
+                match download_result {
+                    Ok(()) => {}
+                    Err(e) if e == "CANCELLED" => return Err(e),
+                    Err(e) if !pinned && e.starts_with("FILE_UNAVAILABLE:") => {
+                        eprintln!("[patch_update] Skipping `{}` — file not available on server ({})",
+                            rel_path, e);
+                        skipped.push(rel_path.clone());
+                        downloaded += file_size;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+
+                // Verify the hash of the downloaded file
+                let actual_hash = Self::sha256_file(&temp_file)?;
+                if &actual_hash != expected_hash {
+                    let _ = std::fs::remove_file(&temp_file);
+                    if pinned {
+                        return Err(format!("Snapshot file failed SHA-256 verification: {}", rel_path));
+                    }
+                    // Hash mismatch — the server copy may be stale/corrupt.
+                    // Skip rather than aborting the entire update.
+                    eprintln!(
+                        "[patch_update] Hash mismatch for `{}` (expected {}, got {}). Skipping.",
+                        rel_path, expected_hash, actual_hash
+                    );
                     skipped.push(rel_path.clone());
                     downloaded += file_size;
                     continue;
                 }
-                Err(e) => return Err(e),
-            }
 
-            // Verify the hash of the downloaded file
-            let actual_hash = Self::sha256_file(&temp_file)?;
-            let expected_hash = &manifest.files[rel_path].sha256;
-            if &actual_hash != expected_hash {
-                let _ = std::fs::remove_file(&temp_file);
-                if pinned {
-                    return Err(format!("Snapshot file failed SHA-256 verification: {}", rel_path));
-                }
-                // Hash mismatch — the server copy may be stale/corrupt.
-                // Skip rather than aborting the entire update.
-                eprintln!(
-                    "[patch_update] Hash mismatch for `{}` (expected {}, got {}). Skipping.",
-                    rel_path, expected_hash, actual_hash
-                );
-                skipped.push(rel_path.clone());
-                downloaded += file_size;
-                continue;
             }
 
             if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
             Self::commit_patch(temp_file, &target_path)?;
 
             repaired.push(rel_path.clone());
-            downloaded += file_size;
+            if !verified_delta { downloaded += file_size; }
         }
 
         if !skipped.is_empty() {
