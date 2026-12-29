@@ -292,9 +292,13 @@ impl Plan {
         let progress=Mutex::new((*received,&mut transfer));
         let mut bodies=HashMap::new();
         let outcome:ResultT<()>={
-            let missing=self.records.iter().zip(&self.reuse)
-                .filter_map(|(r,prior)| prior.is_none().then_some(r));
-            let mut running=futures_util::stream::iter(missing).map(|r|{
+            // Own the bounded record metadata across the async futures;
+            // borrowed iterator closures do not satisfy async_trait's Send lifetimes.
+            let mut missing=Vec::new();
+            for (r,prior) in self.records.iter().zip(&self.reuse) {
+                if prior.is_none(){missing.push(r.clone());}
+            }
+            let mut running=futures_util::stream::iter(missing).map(|r:Record|{
                 let mut remote=self.remote.clone();
                 let progress=&progress;
                 async move {
