@@ -633,11 +633,16 @@ impl S2AppProfile {
 
     /// Compute the SHA-256 hash of a single file and return it as a lowercase hex string.
     pub(super) fn sha256_file(path: &Path) -> Result<String, String> {
+        Self::sha256_file_with_cancel(path, None)
+    }
+
+    pub(super) fn sha256_file_with_cancel(path: &Path, cancel: Option<&CancelToken>) -> Result<String, String> {
         let mut file = File::open(path)
             .map_err(|e| format!("Failed to open `{}` for hashing.\n{:?}", path.display(), e))?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) { return Err("CANCELLED".into()); }
             let n = file.read(&mut buf)
                 .map_err(|e| format!("Error reading `{}` for hashing.\n{:?}", path.display(), e))?;
             if n == 0 { break; }
@@ -998,19 +1003,31 @@ impl AppProfile for S2AppProfile {
         let mut to_download: Vec<(String, u64)> = Vec::new();
         let mut total_download_size: u64 = 0;
 
-        for (rel_path, manifest_entry) in &manifest.files {
+        let mut last_check_report=std::time::Instant::now();
+        for (index, (rel_path, manifest_entry)) in manifest.files.iter().enumerate() {
+            if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
             let full_path = inventory::file(&game_folder, rel_path)?;
-            let needs_download = if full_path.exists() {
-                let local_hash = Self::sha256_file(&full_path)?;
-                local_hash != manifest_entry.sha256
-            } else {
-                true
+            let needs_download = match fs::metadata(&full_path) {
+                // A different size already proves a mismatch. Hash every
+                // equal-size file as before, including user-modified archives.
+                Ok(meta) if meta.len() != manifest_entry.size => true,
+                Ok(_) => Self::sha256_file_with_cancel(&full_path, Some(cancel_token))? != manifest_entry.sha256,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(enrich_io_error("Cannot inspect game file.", &e)),
             };
             if needs_download {
                 to_download.push((rel_path.clone(), manifest_entry.size));
                 total_download_size = total_download_size.checked_add(manifest_entry.size).ok_or("Invalid download size")?;
             }
+            if last_check_report.elapsed()>=std::time::Duration::from_millis(150) || index+1==manifest.files.len() {
+                let _=app.emit_all("progress_info",ProgressPayload {
+                    state:"checking".into(),current:(index+1) as u64,total:manifest.files.len() as u64,
+                });
+                last_check_report=std::time::Instant::now();
+                tokio::task::yield_now().await;
+            }
         }
+        if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
 
         // If nothing needs downloading, we're already up to date
         if to_download.is_empty() {

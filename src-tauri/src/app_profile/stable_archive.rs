@@ -6,7 +6,7 @@ use reqwest::{header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT
     CONTENT_RANGE, ETAG, IF_MATCH, RANGE}, Client, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{collections::{HashMap, HashSet}, fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write}, path::Path, time::{Duration, Instant}};
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, time::{Duration, Instant}};
 
 const EOCD: usize = 22;
 const LOCAL: usize = 30;
@@ -15,6 +15,10 @@ const MAX_CENTRAL: u64 = 8 << 20;
 const MAX_RECORD: u64 = 8 << 20;
 const MAX_MISSING: u64 = 64 << 20;
 const MAX_REQUESTS: usize = 512;
+// Batch adjacent source reads and output writes while keeping only bounded memory.
+// The 256 KiB copy chunks still provide cancellation and local progress points.
+const COPY_BUFFER: usize = 4 << 20;
+const COPY_CHUNK: usize = 256 << 10;
 const ARCHIVE: &str = "game/resources0.s2z";
 
 type ResultT<T> = Result<T, String>;
@@ -237,9 +241,9 @@ impl Plan {
         for r in &records {
             cancelled(cancel)?;
             if let Some(prior)=lookup.get(r.name.as_slice()).filter(|prior|r.matches(prior)) {
-                // Check the source's local ZIP header, not just its directory.
-                // Candidate compressed bytes are still verified by the final target SHA.
-                prior.header(&read_at(&mut local,prior.offset,prior.header_size() as usize)?)?;
+                // The matching central directories nominate a candidate only.
+                // Validate its actual local header in the buffered copy pass below,
+                // rather than doing thousands of separate tiny reads here.
                 reuse.push(Some(prior.offset));
             } else {
                 missing=missing.checked_add(r.len()).ok_or_else(||invalid("missing sizes"))?;
@@ -274,20 +278,35 @@ impl Plan {
             }
         }
         cancelled(cancel)?;
-        let mut out=io(OpenOptions::new().write(true).truncate(true).open(staged))?;
+        let file=io(OpenOptions::new().write(true).truncate(true).open(staged))?;
+        let mut out=BufWriter::with_capacity(COPY_BUFFER,file);
+        let mut local=BufReader::with_capacity(COPY_BUFFER,self.local);
+        let mut local_position=None;
         let mut current=0u64;
         let mut last=Instant::now();
         local_work("rebuilding",current,self.remote.total,*received);
-        let mut buf=[0u8;256*1024];
+        let mut buf=vec![0u8;COPY_CHUNK];
         for (r,prior) in self.records.iter().zip(&self.reuse) {
             cancelled(cancel)?;
             if let Some(offset)=prior {
-                io(self.local.seek(SeekFrom::Start(*offset)))?;
-                let mut remaining=r.len();
+                // Adjacent unchanged source records form one sequential read span.
+                // Do not discard buffered data with a seek at every member boundary.
+                if local_position!=Some(*offset) {
+                    io(local.seek(SeekFrom::Start(*offset)))?;
+                }
+                // Still verify the complete actual local header against the matching
+                // record, before copying any of its bytes into the staged output.
+                let header=r.header_size() as usize;
+                check(header<=buf.len(),"local header length")?;
+                io(local.read_exact(&mut buf[..header]))?;
+                r.header(&buf[..header])?;
+                io(out.write_all(&buf[..header]))?;
+                current+=header as u64;
+                let mut remaining=r.len()-header as u64;
                 while remaining>0 {
                     cancelled(cancel)?;
                     let n=remaining.min(buf.len() as u64) as usize;
-                    io(self.local.read_exact(&mut buf[..n]))?;
+                    io(local.read_exact(&mut buf[..n]))?;
                     io(out.write_all(&buf[..n]))?;
                     remaining-=n as u64; current+=n as u64;
                     if last.elapsed()>=Duration::from_millis(150) {
@@ -295,17 +314,31 @@ impl Plan {
                         last=Instant::now(); tokio::task::yield_now().await;
                     }
                 }
+                local_position=Some(offset.checked_add(r.len()).ok_or_else(||invalid("source extent overflow"))?);
             } else {
                 let data=bodies.remove(&r.offset).ok_or_else(||invalid("missing downloaded record"))?;
                 io(out.write_all(&data))?; current+=data.len() as u64;
+            }
+            if last.elapsed()>=Duration::from_millis(150) {
+                local_work("rebuilding",current,self.remote.total,*received);
+                last=Instant::now(); tokio::task::yield_now().await;
             }
         }
         check(bodies.is_empty(),"unused record body")?;
         io(out.write_all(&self.central))?;io(out.write_all(&self.end))?;
         current+=self.central.len() as u64+self.end.len() as u64;
         check(current==self.remote.total,"rebuilt archive size")?;
-        io(out.sync_all())?; drop(out);
         local_work("rebuilding",current,self.remote.total,*received);
+        // Flushing an entire archive may be slow on some disks; this is disk work,
+        // not downloaded bytes or a measurable percentage. Keep one durable sync.
+        local_work("saving",0,0,*received);
+        cancelled(cancel)?;
+        tokio::task::yield_now().await;
+        cancelled(cancel)?;
+        io(out.flush())?;
+        cancelled(cancel)?;
+        io(out.get_ref().sync_all())?;
+        drop(out); drop(local);
         cancelled(cancel)?;
 
         // Re-read the actual staged file, not just an in-memory candidate hash.
@@ -606,6 +639,68 @@ mod tests {
             cancel.cancel();
             assert_eq!(plan.apply(&staged,&sha,&cancel,&mut got,|_|{},|_,_,_,_|{}).await.unwrap_err(),"CANCELLED");
             assert_eq!(fs::read(&source).unwrap(),old);assert_eq!(fs::read(&staged).unwrap(),b"preimage");
+        });
+    }
+
+    #[test]
+    fn buffered_copy_reordered_spans_validate_every_local_header_and_saving_cancel() {
+        use crate::app_profile::s2::S2AppProfile;
+        runtime().block_on(async {
+            // Reorder old source extents, interleave a missing record, and cross a
+            // real copy-buffer boundary at unaligned local offsets.
+            let a=("a.bin".into(),vec![17;COPY_BUFFER+31]);
+            let b=("b.bin".into(),vec![33;111]);
+            let c=("c.bin".into(),vec![42;777]);
+            let d=("d.bin".into(),vec![61;934]);
+            let old=zip(&[a.clone(),b,c.clone(),d.clone()]);
+            let new=zip(&[c,a,("b.bin".into(),vec![44;113]),d]);
+            let hash=hex::encode(Sha256::digest(&new));
+            let dir=tempfile::tempdir().unwrap();
+            let source=dir.path().join("old.s2z");
+            fs::write(&source,&old).unwrap();
+            let cancel=CancelToken::new();
+            let server=Mock::start(new.clone(),0);
+            let mut got=0;
+            let plan=Plan::prepare_with_client(client(),server.url.clone(),&source,new.len() as u64,&cancel,&mut got).await.unwrap();
+            assert!(plan.reuse[0].unwrap()>plan.reuse[1].unwrap());
+            assert!(plan.reuse[2].is_none());
+            let stage=S2AppProfile::stage_patch(&source).unwrap();
+            let mut phases=Vec::new();
+            plan.apply(&stage,&hash,&cancel,&mut got,|_|{},|step,n,total,received|
+                phases.push((step,n,total,received))).await.unwrap();
+            assert_eq!(fs::read(&stage).unwrap(),new);
+            assert_eq!(fs::read(&source).unwrap(),old);
+            assert!(phases.iter().any(|x|*x==("saving",0,0,got)));
+            assert!(phases.iter().all(|x|x.3==got));
+            assert_eq!(phases.last(),Some(&("verifying",new.len() as u64,new.len() as u64,got)));
+            drop(stage);
+
+            // Corrupt a reused local header without touching its central directory.
+            // Directory matching may nominate it but actual copy must reject it.
+            let mut bad=old.clone();bad[4]^=1;
+            fs::write(&source,&bad).unwrap();
+            let mut got=0;
+            let plan=Plan::prepare_with_client(client(),server.url.clone(),&source,new.len() as u64,&cancel,&mut got).await.unwrap();
+            let stage=S2AppProfile::stage_patch(&source).unwrap();
+            let error=plan.apply(&stage,&hash,&cancel,&mut got,|_|{},|_,_,_,_|{}).await.unwrap_err();
+            assert!(error.contains("local header mismatch"),"{error}");
+            assert_eq!(fs::read(&source).unwrap(),bad);
+            drop(stage);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(),1);
+
+            // Cancellation once all bytes are rebuilt, before durable saving or
+            // readback, must leave only the original archive; no confirmed stage.
+            fs::write(&source,&old).unwrap();
+            let mut got=0;
+            let plan=Plan::prepare_with_client(client(),server.url.clone(),&source,new.len() as u64,&cancel,&mut got).await.unwrap();
+            let stage=S2AppProfile::stage_patch(&source).unwrap();
+            let error=plan.apply(&stage,&hash,&cancel,&mut got,|_|{},|step,_,_,_| {
+                if step=="saving" {cancel.cancel();}
+            }).await.unwrap_err();
+            assert_eq!(error,"CANCELLED");
+            drop(stage);
+            assert_eq!(fs::read(&source).unwrap(),old);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(),1);
         });
     }
 

@@ -204,7 +204,7 @@ impl Patch<'_> {
             return Err("The response ended before the file was downloaded.".into());
         }
         let matches = received == size
-            && S2AppProfile::sha256_file(stage)? == self.manifest.files[rel_path].sha256;
+            && S2AppProfile::sha256_file_with_cancel(stage, Some(self.cancel))? == self.manifest.files[rel_path].sha256;
         if !matches {
             if self.pinned {
                 return Err(format!(
