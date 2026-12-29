@@ -14,6 +14,50 @@ use super::*;
 /// Used to compare on uninstall so we only delete the file if unmodified.
 const LAUNCHER_AUTOEXEC: &str = "set upd_checkForUpdates false\n";
 
+#[cfg(target_os = "windows")]
+const INSTALL_DECLINED: &str = "Installation was cancelled — administrator permission is required to install.";
+
+/// VC++ Redistributable uses /install /quiet /norestart (NOT /silent)
+#[cfg(target_os = "windows")]
+const VCREDIST_ARGS: &str = "/install /quiet /norestart";
+
+/// Held while the VC++ runtime is updated before a launch.
+#[cfg(target_os = "windows")]
+static VCREDIST_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Major, minor and build of a VC++ runtime.
+#[cfg(any(target_os = "windows", test))]
+type VcVersion = [u32; 3];
+
+/// `shipped_x64` is None when the game has no x64 installer or its version
+/// cannot be read. Any registered runtime is then good enough.
+#[cfg(any(target_os = "windows", test))]
+fn vcredist_is_current(shipped_x64: Option<VcVersion>, installed_x64: Option<VcVersion>, any_registered: bool) -> bool {
+    match shipped_x64 {
+        Some(shipped) => installed_x64.map_or(false, |installed| installed >= shipped),
+        None => any_registered,
+    }
+}
+
+/// Parse a file version such as "14.42.34438.0". The last part is not in the registry.
+#[cfg(any(target_os = "windows", test))]
+fn parse_file_version(version: &str) -> Option<VcVersion> {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+/// Parse the `reg query` output of a VC++ runtime key.
+#[cfg(any(target_os = "windows", test))]
+fn parse_vc_runtime(output: &str) -> Option<VcVersion> {
+    let value = |name: &str| output.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        if parts.next()? != name || parts.next()? != "REG_DWORD" { return None; }
+        u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()
+    });
+    if value("Installed")? != 1 { return None; }
+    Some([value("Major")?, value("Minor")?, value("Bld")?])
+}
+
 /// Run Beta NSIS silently and monitor its actual exit. The mapping only
 /// drives the launcher UI. Other prereqs preserve their existing hidden desktop.
 #[cfg(target_os = "windows")]
@@ -91,9 +135,7 @@ fn run_elevated_and_wait(
             let err = GetLastError();
             if err == 1223 {
                 // ERROR_CANCELLED — user clicked "No" on the UAC prompt
-                return Err(
-                    "Installation was cancelled — administrator permission is required to install.".into()
-                );
+                return Err(INSTALL_DECLINED.into());
             }
             return Err(format!(
                 "Failed to start setup (Windows error {}).", err
@@ -144,7 +186,10 @@ fn run_elevated_and_wait(
             if beta_progress.is_some() && exit_code != 0 {
                 return Err(format!("Beta setup did not finish (code {exit_code}). Retry in the same folder to reuse verified files."));
             }
-            if exit_code != 0 {
+            // 3010: installed, restart needed. 1638: a newer version is already there.
+            if matches!(exit_code, 3010 | 1638) {
+                log::info!("Installer finished with code {exit_code}: {exe_path}");
+            } else if exit_code != 0 {
                 return Err(format!(
                     "Installer exited with error code {}.\nPath: {}\nArgs: {}",
                     exit_code, exe_path, args
@@ -559,6 +604,63 @@ impl S2AppProfile {
             }
         }
 
+        Ok(())
+    }
+
+    /// Query a VC++ runtime key, or None when it is not registered.
+    #[cfg(target_os = "windows")]
+    fn query_vc_runtime(arch: &str) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        Command::new("reg")
+            .args(["query", &format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{arch}")])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    /// Version of the x64 runtime installer that comes with the game.
+    #[cfg(target_os = "windows")]
+    fn shipped_vcredist_x64(&self) -> Option<VcVersion> {
+        Self::read_pe_version(&self.find_game_folder().join("VC_redist.x64.exe"))
+            .and_then(|v| parse_file_version(&v))
+    }
+
+    /// Remember that this runtime version was offered, so a failed or declined
+    /// installation does not ask for elevation again at every launch.
+    #[cfg(target_os = "windows")]
+    fn vcredist_marker(&self, version: VcVersion) -> PathBuf {
+        let [major, minor, build] = version;
+        self.temp_folder.join(format!("vcredist-x64-{major}.{minor}.{build}.attempted"))
+    }
+
+    /// Existing installations get game updates without going through install(),
+    /// so bring an outdated x64 runtime up to date before the game starts.
+    /// Only an update that is still running stops the launch.
+    #[cfg(target_os = "windows")]
+    fn update_vcredist_before_launch(&self) -> Result<(), String> {
+        let _guard = match VCREDIST_UPDATE.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("The Visual C++ runtime is still being installed. Try again in a moment.".into());
+            }
+            other => other,
+        };
+        let Some(version) = self.shipped_vcredist_x64() else { return Ok(()) };
+        let marker = self.vcredist_marker(version);
+        if marker.exists() || self.is_vcredist_installed() { return Ok(()); }
+
+        // Without the marker every launch would ask again.
+        if let Err(e) = fs::create_dir_all(&self.temp_folder).and_then(|_| fs::write(&marker, "")) {
+            log::warn!("VC++ Redistributable update skipped, cannot write {}: {e}", marker.display());
+            return Ok(());
+        }
+        let installer = self.find_game_folder().join("VC_redist.x64.exe");
+        log::info!("Updating VC++ Redistributable to {version:?}...");
+        match run_elevated_and_wait(&installer.to_string_lossy(), VCREDIST_ARGS, None) {
+            Ok(_) => log::info!("VC++ Redistributable update finished."),
+            Err(e) => log::warn!("VC++ Redistributable update failed, launching anyway: {e}"),
+        }
         Ok(())
     }
 
@@ -1253,22 +1355,13 @@ impl AppProfile for S2AppProfile {
     fn is_vcredist_installed(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            let registry_key_path_x86 = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x86";
-            let registry_key_path_x64 = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64";
-
-            let x86_ok = Command::new("reg")
-                .args(&["query", registry_key_path_x86])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            let x64_ok = Command::new("reg")
-                .args(&["query", registry_key_path_x64])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            return x86_ok || x64_ok;
+            let x64 = Self::query_vc_runtime("x64");
+            let any_registered = x64.is_some() || Self::query_vc_runtime("x86").is_some();
+            return vcredist_is_current(
+                self.shipped_vcredist_x64(),
+                x64.as_deref().and_then(parse_vc_runtime),
+                any_registered,
+            );
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1343,6 +1436,7 @@ impl AppProfile for S2AppProfile {
             }
 
             // ── VC++ Redistributable (2015–2022) ────────────────────────────
+            let mut vcredist_declined = false;
             if !self.is_vcredist_installed() {
                 // Support both common redistributable filenames
                 let vcredist_x64 = install_folder.join("VC_redist.x64.exe");
@@ -1360,10 +1454,15 @@ impl AppProfile for S2AppProfile {
                         .to_string_lossy()
                         .to_string();
                     self.log_message(&format!("Installing VC++ Redistributable ({})...", name));
-                    // VC++ Redistributable uses /install /quiet /norestart (NOT /silent)
-                    match self.run_installer_with_elevation(&installer, "/install /quiet /norestart").await {
+                    if let Some(version) = self.shipped_vcredist_x64() {
+                        let _ = fs::write(self.vcredist_marker(version), "");
+                    }
+                    match self.run_installer_with_elevation(&installer, VCREDIST_ARGS).await {
                         Ok(_) => self.log_message("VC++ Redistributable installation successful."),
-                        Err(e) => self.log_message(&format!("VC++ Redistributable installation failed: {}", e)),
+                        Err(e) => {
+                            vcredist_declined = e == INSTALL_DECLINED;
+                            self.log_message(&format!("VC++ Redistributable installation failed: {}", e));
+                        }
                     }
                 } else {
                     self.log_message("VC++ Redistributable installer not found in game folder. Skipping.");
@@ -1419,7 +1518,7 @@ impl AppProfile for S2AppProfile {
                 }
             }
 
-            if !self.is_vcredist_installed() {
+            if !vcredist_declined && !self.is_vcredist_installed() {
                 self.log_message("VC++ Redistributable was not detected after installation — retrying...");
                 let vcredist_x64 = install_folder.join("VC_redist.x64.exe");
                 let vcredist_x86_new = install_folder.join("VC_redist.x86.exe");
@@ -1431,7 +1530,7 @@ impl AppProfile for S2AppProfile {
                     else { None };
 
                 if let Some(installer) = vcredist {
-                    let _ = self.run_installer_with_elevation(&installer, "/install /quiet /norestart").await;
+                    let _ = self.run_installer_with_elevation(&installer, VCREDIST_ARGS).await;
                 }
 
                 if self.is_vcredist_installed() {
@@ -1520,6 +1619,9 @@ impl AppProfile for S2AppProfile {
         if self.beta && !shared && game_folder.join(".s2-update/installed.json").exists() {
             return Err("Beta update data is missing or invalid. Verify the installation before playing.".into());
         }
+        #[cfg(target_os = "windows")]
+        self.update_vcredist_before_launch()?;
+
         let autoexec_path = inventory::file(&game_folder, "game/autoexec.cfg")?;
         let autoexec_dir = game_folder.join("game");
         std::fs::create_dir_all(&autoexec_dir)
@@ -1837,5 +1939,63 @@ mod beta_recovery_tests {
         assert_eq!(profile.find_game_folder(), game);
         profile.beta = false;
         assert!(!profile.exists());
+    }
+}
+
+#[cfg(test)]
+mod vcredist_tests {
+    use super::*;
+
+    const SHIPPED: Option<VcVersion> = Some([14, 42, 34438]);
+
+    fn reg_output(installed: &str, minor: &str, build: &str) -> String {
+        format!("\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64\r\n\
+            \x20   Version    REG_SZ    v14.28.29914.00\r\n    Installed    REG_DWORD    {installed}\r\n\
+            \x20   Major    REG_DWORD    0xe\r\n    Minor    REG_DWORD    {minor}\r\n\
+            \x20   Bld    REG_DWORD    {build}\r\n    Rbld    REG_DWORD    0x0\r\n\r\n")
+    }
+
+    #[test]
+    fn x64_runtime_must_be_at_least_the_shipped_version() {
+        assert!(!vcredist_is_current(SHIPPED, None, false), "missing");
+        assert!(!vcredist_is_current(SHIPPED, None, true), "x86 only");
+        assert!(!vcredist_is_current(SHIPPED, Some([14, 28, 29914]), true), "older");
+        assert!(!vcredist_is_current(SHIPPED, Some([14, 42, 34433]), true), "older build");
+        assert!(vcredist_is_current(SHIPPED, SHIPPED, true), "equal");
+        assert!(vcredist_is_current(SHIPPED, Some([14, 44, 1]), true), "newer");
+    }
+
+    #[test]
+    fn without_a_shipped_x64_version_any_runtime_counts() {
+        assert!(vcredist_is_current(None, None, true));
+        assert!(vcredist_is_current(None, Some([14, 28, 29914]), true));
+        assert!(!vcredist_is_current(None, None, false));
+    }
+
+    #[test]
+    fn versions_are_read_from_the_registry_and_the_file() {
+        assert_eq!(parse_vc_runtime(&reg_output("0x1", "0x1c", "0x74da")), Some([14, 28, 29914]));
+        assert_eq!(parse_vc_runtime(&reg_output("0x0", "0x1c", "0x74da")), None);
+        assert_eq!(parse_vc_runtime(&reg_output("0x1", "0x1c", "oops")), None);
+        assert_eq!(parse_vc_runtime(""), None);
+        assert_eq!(parse_file_version("14.42.34438.0"), SHIPPED);
+        assert_eq!(parse_file_version("14.42"), None);
+        assert_eq!(parse_file_version("14.x.34438.0"), None);
+    }
+
+    /// Read only: prints what this PC has registered.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an installed x64 VC++ runtime; S2_QA_GAME_DIR may name a game folder"]
+    fn registered_runtime_on_this_pc() {
+        let output = S2AppProfile::query_vc_runtime("x64").expect("x64 runtime key");
+        let installed = parse_vc_runtime(&output).expect("readable version");
+        println!("installed x64: {installed:?}");
+        if let Some(dir) = std::env::var_os("S2_QA_GAME_DIR") {
+            let profile = S2AppProfile { beta: false, root_folder: dir.into(), temp_folder: PathBuf::new() };
+            let shipped = profile.shipped_vcredist_x64().expect("shipped version");
+            println!("shipped x64: {shipped:?}, current: {}", profile.is_vcredist_installed());
+            assert_eq!(profile.is_vcredist_installed(), installed >= shipped);
+        }
     }
 }
