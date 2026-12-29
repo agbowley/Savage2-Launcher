@@ -369,6 +369,7 @@ async fn patch_update(
     app_name: String,
     profile: String,
     manifest_url: String,
+    force_full_check: Option<bool>,
 ) -> Result<app_profile::PatchResult, String> {
     let app_profile = writable_profile(&state, &app_name, &profile, false)?;
     let cancel_token = state.0.read().unwrap().cancel_token.clone();
@@ -376,7 +377,8 @@ async fn patch_update(
     app_profile.patch_update(
         &app_handle,
         manifest_url,
-        &cancel_token
+        &cancel_token,
+        force_full_check.unwrap_or(true),
     ).await
 }
 

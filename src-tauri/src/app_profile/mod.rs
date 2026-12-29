@@ -8,6 +8,7 @@ use crate::utils::CancelToken;
 pub mod s2;
 mod inventory;
 mod stable_archive;
+mod stable_check;
 mod patch;
 #[cfg(target_os="linux")]
 mod updater_permissions;
@@ -78,7 +79,8 @@ pub trait AppProfile {
         &self,
         app: &AppHandle,
         manifest_url: String,
-        cancel_token: &CancelToken
+        cancel_token: &CancelToken,
+        force_full_check: bool,
     ) -> Result<PatchResult, String>;
 
     async fn install(

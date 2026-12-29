@@ -924,7 +924,8 @@ impl AppProfile for S2AppProfile {
         &self,
         app: &tauri::AppHandle,
         manifest_url: String,
-        cancel_token: &CancelToken
+        cancel_token: &CancelToken,
+        force_full_check: bool,
     ) -> Result<PatchResult, String> {
         let game_folder = self.find_game_folder();
         if !game_folder.exists() {
@@ -968,6 +969,7 @@ impl AppProfile for S2AppProfile {
             ));
         }
 
+        let exact_response = resp.url().as_str() == manifest_url;
         let manifest_text = resp.text().await
             .map_err(|e| format!("Failed to read manifest response.\n{:?}", e))?;
 
@@ -999,35 +1001,68 @@ impl AppProfile for S2AppProfile {
             total: manifest.files.len() as u64,
         });
 
-        // Determine which files need to be downloaded (new or changed)
-        // Only hash files listed in the manifest — skip user mods/extras
-        let mut to_download: Vec<(String, u64)> = Vec::new();
-        let mut total_download_size: u64 = 0;
+        // Fast verification is restricted to immutable official Stable manifests.
+        // Beta/legacy/custom paths retain their previous checking behavior.
+        let stable = !self.beta && exact_response &&
+            stable_archive::target_url(&manifest_url, "game/resources0.s2z").is_some() &&
+            stable_check::strict_manifest(manifest_text.as_bytes()).is_some();
+        let (mut to_download, mut total_download_size, verified_rows) = if stable {
+            let prior = stable_check::load(&game_folder, &manifest, force_full_check);
+            let started = std::time::Instant::now();
+            log::info!("[stable_check] start cached_rows={} full_check={}", prior.len(), force_full_check);
+            struct CancelScanOnDrop(Option<CancelToken>);
+            impl Drop for CancelScanOnDrop {
+                fn drop(&mut self) { if let Some(cancel)=self.0.take() { cancel.cancel(); } }
+            }
+            let mut abort_guard = CancelScanOnDrop(Some(cancel_token.clone()));
+            let scan_cancel = cancel_token.clone();
+            let scan_root = game_folder.clone();
+            let scan_manifest = manifest.clone();
+            let scan_app = app.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                stable_check::scan(&scan_root, &scan_manifest, &prior, &scan_cancel,
+                    |checked, total, read| {
+                        let _ = scan_app.emit_all("progress_info",
+                            update_progress::Event::stable_inventory_check(checked, total, read));
+                    })
+            }).await.map_err(|_| "File checking worker stopped unexpectedly".to_string())?;
+            abort_guard.0 = None;
+            let (changes, bytes, verified) = result?;
+            log::info!("[stable_check] completed files={} changed={} elapsed_ms={}",
+                manifest.files.len(), changes.len(), started.elapsed().as_millis());
+            (changes, bytes, Some(verified))
+        } else {
+            // Determine which files need to be downloaded (new or changed)
+            // Only hash files listed in the manifest — skip user mods/extras
+            let mut to_download: Vec<(String, u64)> = Vec::new();
+            let mut total_download_size: u64 = 0;
 
-        let mut last_check_report=std::time::Instant::now();
-        for (index, (rel_path, manifest_entry)) in manifest.files.iter().enumerate() {
-            if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
-            let full_path = inventory::file(&game_folder, rel_path)?;
-            let needs_download = match fs::metadata(&full_path) {
-                // A different size already proves a mismatch. Hash every
-                // equal-size file as before, including user-modified archives.
-                Ok(meta) if meta.len() != manifest_entry.size => true,
-                Ok(_) => Self::sha256_file_with_cancel(&full_path, Some(cancel_token))? != manifest_entry.sha256,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Err(e) => return Err(enrich_io_error("Cannot inspect game file.", &e)),
-            };
-            if needs_download {
-                to_download.push((rel_path.clone(), manifest_entry.size));
-                total_download_size = total_download_size.checked_add(manifest_entry.size).ok_or("Invalid download size")?;
+            let mut last_check_report=std::time::Instant::now();
+            for (index, (rel_path, manifest_entry)) in manifest.files.iter().enumerate() {
+                if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
+                let full_path = inventory::file(&game_folder, rel_path)?;
+                let needs_download = match fs::metadata(&full_path) {
+                    // A different size already proves a mismatch. Hash every
+                    // equal-size file as before, including user-modified archives.
+                    Ok(meta) if meta.len() != manifest_entry.size => true,
+                    Ok(_) => Self::sha256_file_with_cancel(&full_path, Some(cancel_token))? != manifest_entry.sha256,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(e) => return Err(enrich_io_error("Cannot inspect game file.", &e)),
+                };
+                if needs_download {
+                    to_download.push((rel_path.clone(), manifest_entry.size));
+                    total_download_size = total_download_size.checked_add(manifest_entry.size).ok_or("Invalid download size")?;
+                }
+                if last_check_report.elapsed()>=std::time::Duration::from_millis(150) || index+1==manifest.files.len() {
+                    let _=app.emit_all("progress_info",ProgressPayload {
+                        state:"checking".into(),current:(index+1) as u64,total:manifest.files.len() as u64,
+                    });
+                    last_check_report=std::time::Instant::now();
+                    tokio::task::yield_now().await;
+                }
             }
-            if last_check_report.elapsed()>=std::time::Duration::from_millis(150) || index+1==manifest.files.len() {
-                let _=app.emit_all("progress_info",ProgressPayload {
-                    state:"checking".into(),current:(index+1) as u64,total:manifest.files.len() as u64,
-                });
-                last_check_report=std::time::Instant::now();
-                tokio::task::yield_now().await;
-            }
-        }
+            (to_download, total_download_size, None)
+        };
         if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
 
         // If nothing needs downloading, we're already up to date
@@ -1035,6 +1070,11 @@ impl AppProfile for S2AppProfile {
             #[cfg(target_os="linux")]
             updater_permissions::repair(&game_folder,&manifest,&[])?;
             Self::save_inventory(&game_folder, &manifest_text)?;
+            if !cancel_token.is_cancelled() {
+                if let Some(rows) = verified_rows {
+                    stable_check::save(&game_folder, &manifest, &manifest_text, rows, cancel_token);
+                }
+            }
             return Ok(PatchResult::default());
         }
 
@@ -1161,6 +1201,14 @@ impl AppProfile for S2AppProfile {
         if archive_attempted {
             log::info!("[archive_delta] patch completed through commit elapsed_ms={} received_bytes={} estimated_total_bytes={} repaired={} skipped={}",
                 patch_started.elapsed().as_millis(),downloaded,total_download_size,repaired.len(),skipped.len());
+        }
+        if skipped.is_empty() && !cancel_token.is_cancelled() {
+            if let Some(rows) = verified_rows {
+                // Rows replaced during this update are intentionally not
+                // inferred from final metadata alone; first verify those on
+                // their next check. All unchanged rows remain reusable.
+                stable_check::save(&game_folder, &manifest, &manifest_text, rows, cancel_token);
+            }
         }
         Ok(PatchResult { repaired, skipped })
     }
@@ -1469,6 +1517,10 @@ impl AppProfile for S2AppProfile {
         let manifest = Self::fetch_or_load_manifest(manifest_url, &game_folder).await
             .ok_or("No game file inventory is available. Repair before uninstalling to preserve other files.")?;
         inventory::remove(&game_folder, &manifest, self.beta, LAUNCHER_AUTOEXEC)?;
+        if !self.beta {
+            stable_check::forget(&game_folder);
+            let _ = std::fs::remove_dir(&game_folder);
+        }
 
         // Remove the root/profile folder if empty
         let _ = std::fs::remove_dir(&self.root_folder);

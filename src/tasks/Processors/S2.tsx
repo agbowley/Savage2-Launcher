@@ -77,12 +77,14 @@ export class S2PatchUpdate extends S2Task implements IBaseTask {
     manifestUrl: string;
     repairedFiles: string[] = [];
     skippedFiles: string[] = [];
+    forceFullCheck: boolean;
 
     constructor(manifestUrl: string, channel: ReleaseChannels,
-        profile: string, onFinish: () => void) {
+        profile: string, onFinish: () => void, forceFullCheck = false) {
 
         super(channel, profile, onFinish);
         this.manifestUrl = manifestUrl;
+        this.forceFullCheck = forceFullCheck;
     }
 
     async start(): Promise<void> {
@@ -90,6 +92,7 @@ export class S2PatchUpdate extends S2Task implements IBaseTask {
             appName: "Savage 2",
             profile: this.profile,
             manifestUrl: this.manifestUrl,
+            forceFullCheck: this.forceFullCheck,
         });
         this.repairedFiles = result.repaired;
         this.skippedFiles = result.skipped;

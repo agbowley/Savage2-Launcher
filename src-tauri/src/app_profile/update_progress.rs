@@ -61,6 +61,14 @@ impl Event {
         }
     }
 
+    pub(super) fn stable_inventory_check(current: u64, total: u64, read_bytes: u64) -> Self {
+        Self {
+            read_bytes,
+            can_cancel: true,
+            ..Self::local("checking", current, total)
+        }
+    }
+
     pub fn starting() -> Self {
         Self::local("starting", 0, 0)
     }

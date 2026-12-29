@@ -259,7 +259,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
 
     const repairFiles = async (channel: ReleaseChannels, target: Awaited<ReturnType<typeof resolveS2Release>>) => {
         setState(S2States.REPAIRING);
-        const task = new S2PatchUpdate(target.manifestUrl, channel, profile, () => {});
+        const task = new S2PatchUpdate(target.manifestUrl, channel, profile, () => {}, true);
         await new Promise<void>((resolve, reject) => {
             task.onFinish = resolve;
             task.onError = reject;
