@@ -180,5 +180,10 @@ export async function resolveS2Release(release: ExtendedReleaseData, platform: O
 
     const pointer = new URL("release.json", release.version_url).href;
     return launcherTarget(manifestUrl, downloadUrl,
-        () => fetch<string>(pointer, { method: "GET", responseType: ResponseType.Text }));
+        () => fetch<string>(pointer, {
+            method: "GET",
+            responseType: ResponseType.Text,
+            timeout: 20,
+            headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
+        }));
 }

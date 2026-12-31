@@ -27,7 +27,7 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
             };
             const set = window.setInterval.bind(window), clear = window.clearInterval.bind(window);
             window.setInterval = (cb, duration, ...args) => {
-                if (duration !== 900000) return set(cb,duration,...args);
+                if (duration !== 900000 && duration !== 60000) return set(cb,duration,...args);
                 f.polls.add(cb); return cb;
             };
             window.clearInterval = id => { if (!f.polls.delete(id)) clear(id); };

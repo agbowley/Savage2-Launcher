@@ -5,6 +5,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 mod utils;
 mod destination;
+mod release_version;
 mod app_profile;
 mod mods;
 mod replays;
@@ -864,19 +865,24 @@ fn save_installed_version(
 async fn fetch_remote_version(
     version_url: String
 ) -> Result<String, String> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
     let response = client
         .get(&version_url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
         .send()
         .await
+        .and_then(|response| response.error_for_status())
         .map_err(|e| format!("Failed to fetch remote version from `{}`.\n{:?}", &version_url, e))?;
 
     let text = response
         .text()
         .await
         .map_err(|e| format!("Failed to read remote version response.\n{:?}", e))?;
-
-    Ok(text.trim().to_string())
+    release_version::parse_remote_version(&text)
 }
 
 /// Sends a HEAD request to the given URL and returns the Last-Modified header value.
@@ -1049,7 +1055,11 @@ static LAUNCHER_INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 #[tauri::command]
 async fn check_launcher_update(app: AppHandle) -> Result<Option<String>, String> {
-    match app.updater().skip_events().check().await {
+    let updater = app.updater().skip_events()
+        .timeout(std::time::Duration::from_secs(20))
+        .header("Cache-Control", "no-cache").map_err(|e| e.to_string())?
+        .header("Pragma", "no-cache").map_err(|e| e.to_string())?;
+    match updater.check().await {
         Ok(update) if update.is_update_available() => Ok(Some(update.latest_version().into())),
         Ok(_) | Err(tauri::updater::Error::UpToDate) => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -1059,7 +1069,10 @@ async fn check_launcher_update(app: AppHandle) -> Result<Option<String>, String>
 #[tauri::command]
 async fn install_launcher_update(app: AppHandle) -> Result<(), String> {
     let _guard = LAUNCHER_INSTALL.try_lock().map_err(|_| "Launcher update already running.")?;
-    let update = app.updater().skip_events().check().await.map_err(|e| e.to_string())?;
+    let update = app.updater().skip_events()
+        .header("Cache-Control", "no-cache").map_err(|e| e.to_string())?
+        .header("Pragma", "no-cache").map_err(|e| e.to_string())?
+        .check().await.map_err(|e| e.to_string())?;
     if !update.is_update_available() {
         return Err("Launcher is already up to date.".into());
     }

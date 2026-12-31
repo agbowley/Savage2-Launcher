@@ -4,8 +4,9 @@ import { relaunch } from "@tauri-apps/api/process";
 import { type as osType } from "@tauri-apps/api/os";
 import { invoke } from "@tauri-apps/api/tauri";
 import type { TaskPayload } from "@app/tasks/payload";
-
-const CHECK_INTERVAL_MS = 15 * 60 * 1000;
+import i18n from "@app/i18n";
+import { notifyReleaseUpdate } from "@app/utils/updateNotice";
+import { startUpdateChecks } from "@app/utils/updateChecks";
 
 type NativeUpdaterStatus = { status: string };
 
@@ -17,13 +18,19 @@ export function useLauncherUpdater() {
     const [error, setError] = useState<string | null>(null);
     const checking = useRef(false);
     const updating = useRef(false);
+    const updateGeneration = useRef(0);
 
     useEffect(() => {
+        let disposed = false;
         const check = async () => {
             if (checking.current || updating.current) return;
             checking.current = true;
+            const generation = updateGeneration.current;
             try {
-                setUpdateVersion(await invoke<string | null>("check_launcher_update"));
+                const version = await invoke<string | null>("check_launcher_update");
+                if (disposed || updating.current || generation !== updateGeneration.current) return;
+                setUpdateVersion(version);
+                if (version) void notifyReleaseUpdate("launcher", version, i18n.t("update_available_toast"), "Savage 2 Launcher " + version);
             } catch (e) {
                 console.warn("Launcher update check failed:", e);
             } finally {
@@ -31,13 +38,15 @@ export function useLauncherUpdater() {
             }
         };
 
-        void check();
-        const interval = setInterval(check, CHECK_INTERVAL_MS);
-        return () => clearInterval(interval);
+        const stop = startUpdateChecks(() => { void check(); });
+        return () => { disposed = true; stop(); };
     }, []);
 
     const startUpdate = useCallback(async (mock = false) => {
-        if (updating.current || checking.current) return;
+        if (updating.current) return;
+        // Installation is an explicit click; a background metadata check must
+        // not swallow it or publish stale availability during the install.
+        updateGeneration.current++;
         updating.current = true;
         setError(null);
         const stage = (state: TaskPayload["state"]) =>

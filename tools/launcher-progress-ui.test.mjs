@@ -26,7 +26,7 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
             const set = window.setInterval.bind(window);
             const clear = window.clearInterval.bind(window);
             window.setInterval = (callback, duration, ...args) => {
-                if (duration !== 900000) return set(callback,duration,...args);
+                if (duration !== 900000 && duration !== 60000) return set(callback,duration,...args);
                 periodic.add(callback);
                 return callback;
             };

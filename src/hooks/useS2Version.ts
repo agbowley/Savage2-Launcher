@@ -15,6 +15,8 @@ import { useAuthStore } from "@app/stores/AuthStore";
 import { useToastStore } from "@app/stores/ToastStore";
 import { useModsStore } from "@app/stores/ModsStore";
 import { showToast } from "@app/utils/toast";
+import { notifyReleaseUpdate } from "@app/utils/updateNotice";
+import { startUpdateChecks, UPDATE_CHECK_INTERVAL_MS, LEGACY_CHECK_INTERVAL_MS } from "@app/utils/updateChecks";
 import { tauriFetchJson } from "@app/utils/tauriFetch";
 import { repositoryBaseURL } from "@app/utils/consts";
 import i18n from "@app/i18n";
@@ -128,6 +130,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     const generation = useRef(0);
     const phaseStartedAt = useRef(Date.now());
     const phase = useRef(state);
+    const statusReadFailed = useRef(false);
     const transition = (value: S2States) => {
         if (phase.current !== value) phaseStartedAt.current = Date.now();
         phase.current = value;
@@ -136,6 +139,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     // Invalidate in-flight reads synchronously, before React flushes the task transition.
     const setState = (value: S2States) => {
         generation.current++;
+        statusReadFailed.current = false;
         transition(value);
     };
     const task = useTask("Savage 2", profile);
@@ -151,17 +155,16 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     const [downloadLocation, setDownloadLocation] = useState<string | null>(null);
     const [releaseDate, setReleaseDate] = useState<string | null>(null);
     const [verificationWarning, setVerificationWarning] = useState(false);
-    // Track the last version we sent an "Update Available" notification for
-    // so we don't spam the user with duplicate notifications.
-    const lastNotifiedVersion = useRef<string | null>(null);
-
     const isIdle = isIdleState(state);
+    // Retry a failed status read automatically, but never clear a failed user
+    // install/verification task or resume its download without consent.
+    const canAutoRefresh = isIdle || (state === S2States.ERROR && statusReadFailed.current);
     const detectOnResume = useRef(false);
 
     // Read one coherent status. Only the newest request for this channel may publish;
     // don't use a displayed Play/Update change as a reason to start another read.
     const refresh = useCallback(async (manual = false) => {
-        if (!isIdleState(phase.current)) return;
+        if (!isIdleState(phase.current) && !(phase.current === S2States.ERROR && statusReadFailed.current)) return;
         const token = ++generation.current;
         const args = { appName: "Savage 2", profile };
         let exists: boolean | undefined;
@@ -172,6 +175,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
                 manual ? "detect_installed_version" : "get_installed_version", args) : null;
             if (token !== generation.current) return;
             if (!exists) {
+                statusReadFailed.current = false;
                 setInstalledVersion(null);
                 transition(S2States.NEW_UPDATE);
                 // Show Install immediately, but still retrieve its version for
@@ -179,15 +183,15 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             }
             const remote = await readReleaseStatus(releaseData);
             if (token !== generation.current) return;
+            statusReadFailed.current = false;
             setInstalledVersion(installed);
             setLatestVersion(remote.version);
             if (!exists) return;
             const update = !!installed && (installed !== remote.version || !!remote.update);
             transition(update ? S2States.UPDATE_AVAILABLE : S2States.AVAILABLE);
             const id = remote.update ?? remote.version;
-            if (update && lastNotifiedVersion.current !== id) {
-                lastNotifiedVersion.current = id;
-                showToast(i18n.t("update_available_toast"), i18n.t("savage2_update_body", {
+            if (update) {
+                void notifyReleaseUpdate(releaseData.channel, id, i18n.t("update_available_toast"), i18n.t("savage2_update_body", {
                     name: getTranslatedChannelName(releaseData.channel), version: remote.version,
                 }));
             }
@@ -196,6 +200,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             // A temporary failure must not turn a known Update into Play. On
             // first load keep offline play available if existence was confirmed.
             if (exists === undefined) {
+                statusReadFailed.current = true;
                 transition(S2States.ERROR);
             } else if (phase.current === S2States.CHECKING) {
                 setInstalledVersion(installed);
@@ -206,16 +211,15 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     }, [profile, releaseData]);
 
     useEffect(() => {
-        if (!isIdle) return;
-        if (detectOnResume.current) {
+        if (!canAutoRefresh) return;
+        const legacy = releaseData.channel === "legacy";
+        const stop = startUpdateChecks(() => {
+            const manual = detectOnResume.current;
             detectOnResume.current = false;
-            void refresh(true);
-        } else {
-            void refresh();
-        }
-        const timer = setInterval(() => { void refresh(); }, 15 * 60 * 1000);
-        return () => { ++generation.current; clearInterval(timer); };
-    }, [isIdle, refresh]);
+            void refresh(manual);
+        }, legacy ? LEGACY_CHECK_INTERVAL_MS : UPDATE_CHECK_INTERVAL_MS, !legacy);
+        return () => { ++generation.current; stop(); };
+    }, [canAutoRefresh, refresh, releaseData.channel]);
 
     useEffect(() => {
         if (!isIdle) return;
@@ -594,7 +598,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     };
 
     const checkForUpdates = async () => {
-        if (phase.current === S2States.ERROR) {
+        if (phase.current === S2States.ERROR && !statusReadFailed.current) {
             detectOnResume.current = true;
             setState(S2States.CHECKING);
         } else {
@@ -652,7 +656,6 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             setInstallPath(path);
             setInstalledVersion(null);
             setVerificationWarning(false);
-            lastNotifiedVersion.current = null;
             // Re-detect this folder even if remote version discovery fails.
             detectOnResume.current = true;
             setState(S2States.CHECKING);
