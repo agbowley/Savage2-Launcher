@@ -563,8 +563,9 @@ pub async fn run(
     app: &tauri::AppHandle,
     cancel: &CancelToken,
     bootstrap: Option<tempfile::TempPath>,
+    repair: bool,
 ) -> Result<PatchResult, String> {
-    once(root, manifest, app, cancel, bootstrap)
+    once(root, manifest, app, cancel, bootstrap, repair)
         .await
         .map_err(RunError::message)
 }
@@ -582,6 +583,7 @@ pub async fn run_managed_linux(
     app: &tauri::AppHandle,
     cancel: &CancelToken,
     packaged: bool,
+    repair: bool,
 ) -> Result<PatchResult, String> {
     use super::linux_recovery as recovery;
     struct Launcher<'a> {
@@ -589,6 +591,7 @@ pub async fn run_managed_linux(
         manifest: &'a str,
         app: &'a tauri::AppHandle,
         cancel: &'a CancelToken,
+        repair: bool,
     }
     #[async_trait::async_trait]
     impl recovery::Delivery for Launcher<'_> {
@@ -603,6 +606,7 @@ pub async fn run_managed_linux(
                 self.app,
                 self.cancel,
                 temp,
+                self.repair,
             )
             .await
             .map_err(|e| match e {
@@ -642,6 +646,7 @@ pub async fn run_managed_linux(
         manifest,
         app,
         cancel,
+        repair,
     };
     recovery::deliver(
         &io,
@@ -664,6 +669,7 @@ async fn once(
     app: &tauri::AppHandle,
     cancel: &CancelToken,
     bootstrap: Option<tempfile::TempPath>,
+    repair: bool,
 ) -> Result<PatchResult, RunError> {
     let id = snapshot(manifest)?.to_owned();
     let app = app.clone();
@@ -671,7 +677,7 @@ async fn once(
     let operation = crate::lifecycle::protect_current().map_err(RunError::from)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = operation;
-        update(root, id, app, cancel, bootstrap)
+        update(root, id, app, cancel, bootstrap, repair)
     }).await
         .map_err(|e| e.to_string())?
 }
@@ -682,13 +688,21 @@ fn update(
     app: tauri::AppHandle,
     cancel: CancelToken,
     bootstrap: Option<tempfile::TempPath>,
+    repair: bool,
 ) -> Result<PatchResult, RunError> {
-    update_process(root,id,cancel,bootstrap,|event| {let _=app.emit_all("progress_info",event);})
+    update_process(root,id,cancel,bootstrap,repair,|event| {let _=app.emit_all("progress_info",event);})
+}
+
+// The signed helper's repair mode alone permits recovering a damaged primary
+// receipt from an authenticated backup. Never reset receipts or relax the
+// snapshot: explicit verification still targets the same immutable release.
+fn helper_args(id: &str, repair: bool) -> [&str; 2] {
+    [if repair { "repair" } else { "update" }, id]
 }
 
 fn update_process(
     root:PathBuf,id:String,cancel:CancelToken,bootstrap:Option<tempfile::TempPath>,
-    mut emit:impl FnMut(update_progress::Event)
+    repair: bool, mut emit:impl FnMut(update_progress::Event)
 )->Result<PatchResult,RunError>{
     if cancel.is_cancelled() {
         return Err("CANCELLED".into());
@@ -707,7 +721,7 @@ fn update_process(
     // while the helper has already started replacing the live files.
     emit(update_progress::Event::starting());
     command
-        .args(["update", &id])
+        .args(helper_args(&id, repair))
         .current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -797,10 +811,39 @@ mod tests {
             std::fs::write(&helper,format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&helper,std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut count=0;
-            let outcome=update_process(root.path().to_owned(),id.into(),CancelToken::new(),None,|_|count+=1);
+            let outcome=update_process(root.path().to_owned(),id.into(),CancelToken::new(),None,false,|_|count+=1);
             assert!(count>0); // the real progress monitor stays wired up
             let kind=match outcome{Ok(_)=>"ok",Err(RunError::OldManagedLink)=>"link",Err(RunError::Other(_))=>"other"};
             assert_eq!(kind,expected,"{body}, {id}");
+        }
+    }
+
+    #[test]
+    fn explicit_verify_uses_repair_and_keeps_the_immutable_snapshot() {
+        let id="53064007075-1";
+        let mut ordinary=Command::new("fixture");
+        ordinary.args(helper_args(id,false));
+        assert_eq!(ordinary.get_args().collect::<Vec<_>>(),["update",id]);
+        let mut repair=Command::new("fixture");
+        repair.args(helper_args(id,true));
+        assert_eq!(repair.get_args().collect::<Vec<_>>(),["repair",id]);
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn managed_helper_process_receives_repair_mode_only_when_requested() {
+        use std::os::unix::fs::PermissionsExt;
+        let root=tempfile::tempdir().unwrap();
+        let state=root.path().join(".s2-update");
+        std::fs::create_dir(&state).unwrap();
+        let receipt=serde_json::json!({"schema":1,"platform":"linux","channel":"beta","snapshot":"50-1"});
+        std::fs::write(state.join("installed.json"),[&[0u8;64][..],receipt.to_string().as_bytes()].concat()).unwrap();
+        let path=executable(root.path());
+        for repair in [false,true] {
+            let expected=if repair {"repair"} else {"update"};
+            std::fs::write(&path,format!("#!/bin/sh\ntest \"$1\" = {expected} && test \"$2\" = 50-1\n")).unwrap();
+            std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(update_process(root.path().to_owned(),"50-1".into(),CancelToken::new(),None,repair,|_|{}).is_ok());
         }
     }
 
