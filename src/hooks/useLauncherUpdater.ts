@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, TauriEvent } from "@tauri-apps/api/event";
-import { relaunch } from "@tauri-apps/api/process";
 import { type as osType } from "@tauri-apps/api/os";
 import { invoke } from "@tauri-apps/api/tauri";
 import type { TaskPayload } from "@app/tasks/payload";
@@ -97,7 +96,7 @@ export function useLauncherUpdater() {
             // it or claim DONE proves the new MSI was installed.
             if (platform !== "Windows_NT") {
                 stage("restarting");
-                await relaunch();
+                // Native updater restarts while holding the exclusive operation lease.
             }
         } catch (e) {
             console.warn("Launcher update failed:", e);

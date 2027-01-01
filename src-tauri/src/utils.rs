@@ -140,8 +140,16 @@ pub async fn download(
     #[cfg(windows)]
     if let Some(parent) = output_path.parent() { check_space(parent, total)?; }
 
-    let mut file = File::create(output_path).map_err(|e| {
-        enrich_io_error(&format!("Failed to create file `{}`.", output_path.display()), &e)
+    let parent = output_path.parent().ok_or("Missing download directory")?;
+    let owned_setup = parent.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".s2-launcher-download-"));
+    let mut temporary = if owned_setup { None } else {
+        Some(tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?)
+    };
+    let mut file = match &temporary {
+        Some(stage) => stage.reopen(),
+        None => File::create(output_path),
+    }.map_err(|e| {
+        enrich_io_error(&format!("Failed to create file {}.", output_path.display()), &e)
     })?;
     let result = async {
         let mut current = 0u64;
@@ -164,9 +172,13 @@ pub async fn download(
     }.await;
     drop(file);
     if result.is_err() {
-        let _ = std::fs::remove_file(output_path);
+        if owned_setup { let _ = std::fs::remove_file(output_path); }
+        return result;
     }
-    result
+    if let Some(stage) = temporary.take() {
+        stage.persist(output_path).map_err(|e| format!("Cannot finish download: {}",e.error))?;
+    }
+    Ok(())
 }
 
 pub fn extract(from: &Path, to: &Path) -> Result<(), String> {

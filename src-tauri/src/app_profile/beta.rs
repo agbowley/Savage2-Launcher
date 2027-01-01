@@ -607,8 +607,11 @@ async fn once(
     let id = snapshot(manifest)?.to_owned();
     let app = app.clone();
     let cancel = cancel.clone();
-    tauri::async_runtime::spawn_blocking(move || update(root, id, app, cancel, bootstrap))
-        .await
+    let operation = crate::lifecycle::protect_current().map_err(RunError::from)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation;
+        update(root, id, app, cancel, bootstrap)
+    }).await
         .map_err(|e| e.to_string())?
 }
 

@@ -28,6 +28,7 @@ export class ReplayDownloadTask extends BaseTask implements IBaseTask {
     async start(): Promise<void> {
         await invoke("download_replay_file", {
             matchId: this.matchId,
+            taskId: this.taskUUID,
         });
     }
 

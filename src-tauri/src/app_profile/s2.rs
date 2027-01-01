@@ -107,8 +107,10 @@ fn run_elevated_and_wait(
         if let Some(dir)=&vc_dir { sei.lpDirectory=dir.as_ptr(); }
         sei.nShow = SW_HIDE;
 
+        let setup = crate::lifecycle::child_setup::Setup::before(Path::new(exe_path))?;
         if ShellExecuteExW(&mut sei) == 0 {
             let err = GetLastError();
+            if let Some(setup) = &setup { setup.finished()?; }
             if err == 1223 {
                 // ERROR_CANCELLED — user clicked "No" on the UAC prompt
                 return Err(INSTALL_DECLINED.into());
@@ -122,6 +124,11 @@ fn run_elevated_and_wait(
             return Err("Unable to monitor setup. Close any running setup before retrying.".into());
         }
         {
+            if let Some(setup) = &setup {
+                // Keep waiting even if recording the PID fails. A pending
+                // marker blocks a duplicate launch after an unexpected exit.
+                if let Err(e) = setup.started(sei.hProcess) { log::warn!("Cannot record setup process: {e}"); }
+            }
             let mut exit_code: u32 = 0;
             if let Some((app, _)) = &beta_progress {
                 let _ = app.emit_all("progress_info", serde_json::json!({
@@ -153,6 +160,9 @@ fn run_elevated_and_wait(
                 }
             };
             CloseHandle(sei.hProcess);
+            if completed {
+                if let Some(setup) = &setup { setup.finished()?; }
+            }
             if !completed {
                 return Err("Lost contact with setup. Close any running setup before retrying.".into());
             }
@@ -410,7 +420,9 @@ impl S2AppProfile {
             let installer_url = installer_url.to_owned();
             let app = app.clone();
             let cancel = cancel.clone();
+            let operation = crate::lifecycle::protect_current()?;
             tauri::async_runtime::spawn_blocking(move || {
+                let _operation = operation;
                 let install_destination = install_dir.to_str().ok_or("Invalid install directory path")?
                     .trim_end_matches(['/', '\\']);
                 // IPC failure must not turn a successful install into a failure.
@@ -525,8 +537,10 @@ impl S2AppProfile {
             sei.lpFile = file.as_ptr();
             sei.nShow = SW_SHOWNORMAL;
 
+            let setup = crate::lifecycle::child_setup::Setup::before(installer_path)?;
             if ShellExecuteExW(&mut sei) == 0 {
                 let err = GetLastError();
+                if let Some(setup) = &setup { setup.finished()?; }
                 if err == 1223 {
                     return Err(
                         "Installation was cancelled — administrator permission is required.".into()
@@ -539,11 +553,21 @@ impl S2AppProfile {
             }
 
             if sei.hProcess != 0 {
-                WaitForSingleObject(sei.hProcess, INFINITE);
+                if let Some(setup) = &setup {
+                    if let Err(e) = setup.started(sei.hProcess) { log::warn!("Cannot record setup process: {e}"); }
+                }
+                let wait = WaitForSingleObject(sei.hProcess, INFINITE);
+                if wait != 0 {
+                    CloseHandle(sei.hProcess);
+                    return Err("Lost contact with setup. Let it finish before retrying.".into());
+                }
+                if let Some(setup) = &setup { setup.finished()?; }
                 // We intentionally ignore the exit code — the legacy installer
                 // always shows a Start Menu error dialog that causes a non-zero
                 // exit, but the game files are installed correctly.
                 CloseHandle(sei.hProcess);
+            } else {
+                return Err("Unable to monitor setup. Close any running setup before retrying.".into());
             }
         }
 
@@ -786,8 +810,7 @@ impl AppProfile for S2AppProfile {
 
             let installer_filename = if is_legacy_installer { "legacy-setup.exe" } else { "Savage2CEInstall.exe" };
             // Keep elevated payloads in launcher-owned storage, isolated per attempt.
-            let staging = tempfile::tempdir_in(&self.temp_folder)
-                .map_err(|e| format!("Cannot stage setup in {}: {e}", self.temp_folder.display()))?;
+            let staging = crate::lifecycle::OwnedStage::new(&self.temp_folder)?;
             let installer_path = &staging.path().join(installer_filename);
             let transfer = download(Some(app), &zip_url, &installer_path, Some(cancel_token));
             #[cfg(windows)]
@@ -851,7 +874,10 @@ impl AppProfile for S2AppProfile {
                 // can interact with it.  Exit code is ignored; we verify the
                 // executable exists afterwards inside run_legacy_installer.
                 #[cfg(target_os = "windows")]
-                self.run_legacy_installer(app, installer_path).await?;
+                {
+                    let _operation = crate::lifecycle::protect_current()?;
+                    self.run_legacy_installer(app, installer_path).await?;
+                }
 
                 #[cfg(not(target_os = "windows"))]
                 return Err("EXE installers are only supported on Windows.".into());
@@ -896,8 +922,7 @@ impl AppProfile for S2AppProfile {
                 "zip"
             };
             let archive_name = format!("update.{}", archive_ext);
-            let staging = tempfile::tempdir_in(&folder)
-                .map_err(|e| format!("Cannot stage archive in {}: {e}", folder.display()))?;
+            let staging = crate::lifecycle::OwnedStage::new(&folder)?;
             let zip_path = &staging.path().join(archive_name);
             download(Some(app), &zip_url, &zip_path, Some(cancel_token)).await?;
             if installer_hash.is_some() {
@@ -943,10 +968,14 @@ impl AppProfile for S2AppProfile {
             );
 
             let archive = zip_path.to_owned();
-            tauri::async_runtime::spawn_blocking(move || extract(&archive, &folder))
-                .await.map_err(|e| e.to_string())??;
-
-            let _ = remove_file(&zip_path);
+            let operation = crate::lifecycle::protect_current()?;
+            // Move the staging guard with the blocking extractor so dropping
+            // the IPC receiver cannot unlink the archive while it is in use.
+            tauri::async_runtime::spawn_blocking(move || {
+                let _operation = operation;
+                let _stage = staging;
+                extract(&archive, &folder)
+            }).await.map_err(|e| e.to_string())??;
 
             if !self.find_exec()?.is_file() {
                 return Err(format!("Setup finished without installing the game in {}. Check the drive and retry.", self.root_folder.display()));

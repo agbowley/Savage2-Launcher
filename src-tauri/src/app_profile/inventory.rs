@@ -79,6 +79,9 @@ fn validate_paths(manifest:&Manifest, fold:bool)->Result<(),String>{
     use std::collections::BTreeMap;
     let mut paths:BTreeMap<String,(String,bool)>=BTreeMap::new();
     for name in manifest.files.keys(){
+        if name.to_ascii_lowercase().starts_with(".s2-launcher-") {
+            return Err(format!("Reserved launcher recovery path: {name}"));
+        }
         let components:Vec<_>=name.split('/').collect();
         let mut exact=String::new();
         for (i,part) in components.iter().enumerate(){

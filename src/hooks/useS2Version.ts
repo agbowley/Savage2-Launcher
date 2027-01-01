@@ -169,7 +169,9 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         const args = { appName: "Savage 2", profile };
         let exists: boolean | undefined;
         let installed: string | null = null;
+        let recovering = false;
         try {
+            recovering = await invoke<boolean>("requires_recovery", { profile });
             exists = await invoke<boolean>("exists", args);
             installed = exists ? await invoke<string | null>(
                 manual ? "detect_installed_version" : "get_installed_version", args) : null;
@@ -187,7 +189,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             setInstalledVersion(installed);
             setLatestVersion(remote.version);
             if (!exists) return;
-            const update = !!installed && (installed !== remote.version || !!remote.update);
+            const update = recovering || (!!installed && (installed !== remote.version || !!remote.update));
             transition(update ? S2States.UPDATE_AVAILABLE : S2States.AVAILABLE);
             const id = remote.update ?? remote.version;
             if (update) {
@@ -204,7 +206,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
                 transition(S2States.ERROR);
             } else if (phase.current === S2States.CHECKING) {
                 setInstalledVersion(installed);
-                transition(exists ? S2States.AVAILABLE : S2States.NEW_UPDATE);
+                transition(exists ? (recovering ? S2States.UPDATE_AVAILABLE : S2States.AVAILABLE) : S2States.NEW_UPDATE);
             }
             if (manual && token === generation.current) showErrorDialog(String(e));
         }
@@ -255,6 +257,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         try {
             await invoke("save_installed_version", { appName: "Savage 2", profile, version });
         } catch (e) {
+            if (await invoke<boolean>("requires_recovery", { profile })) throw e;
             console.error("Failed to save installed version:", e);
         }
         setLatestVersion(version);
@@ -295,7 +298,9 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             });
             if (!needsRepair) return;
         } catch (e) {
-            // Keep offline play available when the fileserver can't be reached.
+            // A known interrupted install must never fall back to offline Play.
+            // Native launch has the same guard for tray/deep-link/replay callers.
+            if (await invoke<boolean>("requires_recovery", { profile })) throw e;
             console.warn("File verification failed, launching anyway:", e);
             return;
         }

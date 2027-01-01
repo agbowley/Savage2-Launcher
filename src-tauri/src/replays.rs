@@ -218,15 +218,14 @@ pub async fn download_replay_file(
     app: AppHandle,
     state: tauri::State<'_, crate::State>,
     match_id: i32,
+    task_id: String,
 ) -> Result<String, String> {
-    let (dest_path, cancel_token, url) = {
-        let inner = state.0.read().map_err(|e| format!("Lock error: {}", e))?;
-        inner.cancel_token.reset();
-        let replay_dir = ensure_replay_dir_path()?;
-        let dest_path = replay_dir.join(format!("{}.s2r", match_id));
-        let url = format!("https://savage2.net/api/replays/{}", match_id);
-        (dest_path, inner.cancel_token.clone(), url)
-    };
+    let _ = state;
+    let operation = crate::lifecycle::ACTIVITY.begin(crate::lifecycle::Kind::Write, Some(task_id))?;
+    let cancel_token = operation.token();
+    let replay_dir = ensure_replay_dir_path()?;
+    let dest_path = replay_dir.join(format!("{}.s2r", match_id));
+    let url = format!("https://savage2.net/api/replays/{}", match_id);
 
     loop {
         wait_for_replay_download(&app, &url, &cancel_token).await?;

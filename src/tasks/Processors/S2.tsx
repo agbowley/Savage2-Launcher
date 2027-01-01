@@ -46,6 +46,7 @@ export class S2Download extends S2Task implements IBaseTask {
         const actual = await invoke<{ version: string; snapshot: string } | null>("download_and_install", {
             appName: "Savage 2",
             profile: this.profile,
+            taskId: this.taskUUID,
             zipUrls: [ this.zipUrl ],
             sigUrls: sigUrls,
         });
@@ -65,6 +66,7 @@ export class S2Uninstall extends S2Task implements IBaseTask {
         return await invoke("uninstall", {
             appName: "Savage 2",
             profile: this.profile,
+            taskId: this.taskUUID,
             manifestUrl: this.manifestUrl,
         });
     }
@@ -93,6 +95,7 @@ export class S2PatchUpdate extends S2Task implements IBaseTask {
         const result = await invoke<PatchResult>("patch_update", {
             appName: "Savage 2",
             profile: this.profile,
+            taskId: this.taskUUID,
             manifestUrl: this.manifestUrl,
             forceFullCheck: this.forceFullCheck,
         });

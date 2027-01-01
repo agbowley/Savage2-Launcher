@@ -4,6 +4,7 @@
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod utils;
+mod lifecycle;
 mod destination;
 mod release_version;
 mod app_profile;
@@ -38,7 +39,7 @@ unsafe impl Send for GameProcess {}
 /// If a profile key is present, that profile's game is currently running.
 pub static GAME_PROCESSES: Mutex<Option<HashMap<String, GameProcess>>> = Mutex::new(None);
 use tauri::{AppHandle, Manager, CustomMenuItem, SystemTray, SystemTrayMenu, SystemTrayMenuItem, SystemTraySubmenu, SystemTrayEvent};
-use utils::CancelToken;
+use lifecycle::{ACTIVITY, Kind};
 use window_shadows::set_shadow;
 
 // ── WebView2 crash watchdog ────────────────────────────────────────
@@ -152,7 +153,6 @@ pub struct InnerState {
     pub s2_folder: PathBuf,
     pub launcher_folder: PathBuf,
     pub temp_folder: PathBuf,
-    pub cancel_token: CancelToken,
 
     pub settings: Settings,
 }
@@ -236,6 +236,24 @@ const S2_PROFILES: &[&str] = &["latest", "beta", "legacy"];
 fn init(state: tauri::State<State>) -> Result<(), String> {
     let mut state_guard = state.0.write().unwrap();
     state_guard.init()?;
+    // Startup cleanup is best-effort and scoped to new, owned stage dirs.
+    // An orphan setup may still be working; never treat that as a reason to
+    // reset settings, erase its journal or prevent the rest of the UI loading.
+    if let Ok(_operation) = ACTIVITY.begin(Kind::Settings, None) {
+        if let Err(e) = lifecycle::check_stages(&state_guard.temp_folder) {
+            log::warn!("Setup recovery pending: {e}");
+        }
+        for &profile in S2_PROFILES {
+            let root = state_guard.settings.destination(&state_guard.local_data_dir, profile);
+            if destination::validate_saved(&state_guard.settings, &state_guard.local_data_dir, profile).is_ok() {
+                for folder in [&root, &root.join(destination::NESTED)] {
+                    if let Err(e) = lifecycle::check_native_writer(folder).and_then(|_| lifecycle::check_stages(folder)) {
+                        log::warn!("Game recovery pending for {profile}: {e}");
+                    }
+                }
+            }
+        }
+    }
 
     // Scan each profile for installed versions on startup.
     // This uses PE resource / binary scan — it's instant and doesn't launch the game.
@@ -248,8 +266,11 @@ fn init(state: tauri::State<State>) -> Result<(), String> {
             }
         }
 
-        // Build the profile's root folder
+        // Never infer a new version from a partially replaced executable.
         let root_folder = state_guard.settings.destination(&state_guard.local_data_dir, profile);
+        let candidate = root_folder.join(destination::NESTED);
+        if lifecycle::interrupted(&root_folder, &candidate).unwrap_or(true)
+            || lifecycle::interrupted(&root_folder, &root_folder).unwrap_or(true) { continue; }
 
         let app_profile = S2AppProfile {
             beta: profile == "beta",
@@ -337,8 +358,26 @@ fn writable_profile(state: &State, app: &str, profile: &str, install: bool) -> R
         return Err("Game files are unavailable. Check the drive and install location.".into());
     }
     check_install_folder(&target.root_folder)?;
+    let game = PathBuf::from(target.get_install_path()?);
+    lifecycle::check_native_writer(&game)?;
+    lifecycle::check_stages(&target.temp_folder)?;
+    lifecycle::check_stages(&game)?;
     destination::remember(&target.root_folder, profile)?;
     Ok(target)
+}
+
+fn profile_recovery(state: &State, profile: &str, app_profile: &dyn AppProfile) -> Result<bool, String> {
+    let root = {
+        let guard = state.0.read().unwrap();
+        guard.settings.destination(&guard.local_data_dir, profile)
+    };
+    lifecycle::interrupted(&root, std::path::Path::new(&app_profile.get_install_path()?))
+}
+
+#[tauri::command]
+fn requires_recovery(state: tauri::State<'_, State>, profile: String) -> Result<bool, String> {
+    let app = create_app_profile("Savage 2".into(), &state, profile.clone())?;
+    profile_recovery(&state, &profile, app.as_ref())
 }
 
 #[tauri::command(async)]
@@ -348,17 +387,22 @@ async fn download_and_install(
     app_name: String,
     profile: String,
     zip_urls: Vec<String>,
-    sig_urls: Vec<String>
+    sig_urls: Vec<String>,
+    task_id: String,
 ) -> Result<Option<app_profile::InstalledRelease>, String> {
+    let operation = ACTIVITY.begin(Kind::Write, Some(task_id))?;
     let app_profile = writable_profile(&state, &app_name, &profile, true)?;
-    let cancel_token = state.0.read().unwrap().cancel_token.clone();
-    cancel_token.reset();
-    app_profile.download_and_install(
+    let game = PathBuf::from(app_profile.get_install_path()?);
+    let recovery = lifecycle::Recovery::begin(&app_profile.root_folder, &game)?;
+    let cancel_token = operation.token();
+    let installed = app_profile.download_and_install(
         &app_handle,
         zip_urls,
         sig_urls,
         &cancel_token
-    ).await
+    ).await?;
+    recovery.completed()?;
+    Ok(installed)
 }
 
 #[tauri::command(async)]
@@ -369,16 +413,22 @@ async fn patch_update(
     profile: String,
     manifest_url: String,
     force_full_check: Option<bool>,
+    task_id: String,
 ) -> Result<app_profile::PatchResult, String> {
+    let operation = ACTIVITY.begin(Kind::Write, Some(task_id))?;
     let app_profile = writable_profile(&state, &app_name, &profile, false)?;
-    let cancel_token = state.0.read().unwrap().cancel_token.clone();
-    cancel_token.reset();
-    app_profile.patch_update(
+    let game = PathBuf::from(app_profile.get_install_path()?);
+    let recovery = lifecycle::Recovery::begin(&app_profile.root_folder, &game)?;
+    let cancel_token = operation.token();
+    let result = app_profile.patch_update(
         &app_handle,
         manifest_url,
         &cancel_token,
-        force_full_check.unwrap_or(true),
-    ).await
+        recovery.was_interrupted || force_full_check.unwrap_or(true),
+    ).await?;
+    if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
+    if result.skipped.is_empty() { recovery.completed()?; }
+    Ok(result)
 }
 
 #[tauri::command(async)]
@@ -389,12 +439,13 @@ async fn verify_files(
     profile: String,
     manifest_url: String,
 ) -> Result<bool, String> {
+    let _operation = ACTIVITY.begin(Kind::Verify, None)?;
     let app_profile = create_app_profile(
         app_name,
         &state,
-        profile
+        profile.clone()
     )?;
-
+    if profile_recovery(&state, &profile, app_profile.as_ref())? { return Ok(true); }
     app_profile.verify_files(&app_handle, &manifest_url).await
 }
 
@@ -404,9 +455,15 @@ async fn uninstall(
     app_name: String,
     profile: String,
     manifest_url: String,
+    task_id: String,
 ) -> Result<(), String> {
+    let operation = ACTIVITY.begin(Kind::Write, Some(task_id))?;
+    operation.protect()?;
     let app_profile = writable_profile(&state, &app_name, &profile, false)?;
+    let game = PathBuf::from(app_profile.get_install_path()?);
+    let recovery = lifecycle::Recovery::begin(&app_profile.root_folder, &game)?;
     app_profile.uninstall(&manifest_url).await?;
+    recovery.completed()?;
 
     // Clear the cached installed version since the game is now removed
     let mut state_guard = state.0.write().unwrap();
@@ -639,6 +696,7 @@ fn launch(
     ms_password: Option<String>,
     replay_filename: Option<String>,
 ) -> Result<(), String> {
+    let _operation = ACTIVITY.begin(Kind::Launch, None)?;
     // Check if THIS profile is already running (other profiles are allowed)
     {
         let guard = GAME_PROCESSES.lock().unwrap();
@@ -656,6 +714,13 @@ fn launch(
     {
         let guard = state.0.read().unwrap();
         destination::validate_saved(&guard.settings, &guard.local_data_dir, &profile)?;
+        lifecycle::check_stages(&guard.temp_folder)?;
+    }
+    let game = PathBuf::from(app_profile.get_install_path()?);
+    lifecycle::check_native_writer(&game)?;
+    lifecycle::check_stages(&game)?;
+    if profile_recovery(&state, &profile, app_profile.as_ref())? {
+        return Err(lifecycle::REPAIR.into());
     }
     let replay_path = replay_filename
         .as_deref()
@@ -767,8 +832,10 @@ fn get_installed_version(
     _app_name: String,
     profile: String
 ) -> Result<Option<String>, String> {
+    let app_profile = create_app_profile("Savage 2".into(), &state, profile.clone())?;
+    if profile_recovery(&state, &profile, app_profile.as_ref())? { return Ok(None); }
     if profile == "beta" {
-        let path = create_app_profile("Savage 2".into(), &state, profile.clone())?.get_install_path()?;
+        let path = app_profile.get_install_path()?;
         if let Some(record) = app_profile::beta::receipt(std::path::Path::new(&path)) {
             if let Some(version) = record["version"].as_str() { return Ok(Some(version.to_owned())); }
         }
@@ -816,8 +883,10 @@ fn detect_installed_version(
     app_name: String,
     profile: String
 ) -> Result<Option<String>, String> {
+    let app_profile = create_app_profile(app_name.clone(), &state, profile.clone())?;
+    if profile_recovery(&state, &profile, app_profile.as_ref())? { return Ok(None); }
     if profile == "beta" {
-        let path = create_app_profile(app_name.clone(), &state, profile.clone())?.get_install_path()?;
+        let path = app_profile.get_install_path()?;
         if let Some(record) = app_profile::beta::receipt(std::path::Path::new(&path)) {
             if let Some(version) = record["version"].as_str() { return Ok(Some(version.to_owned())); }
         }
@@ -853,6 +922,10 @@ fn save_installed_version(
     profile: String,
     version: String
 ) -> Result<(), String> {
+    let app_profile = create_app_profile("Savage 2".into(), &state, profile.clone())?;
+    if profile_recovery(&state, &profile, app_profile.as_ref())? {
+        return Err(lifecycle::REPAIR.into());
+    }
     let mut state_guard = state.0.write().unwrap();
     state_guard.settings.profile_versions.insert(profile, version);
     state_guard.save_settings_file()?;
@@ -929,6 +1002,7 @@ async fn set_profile_location(
     profile: String,
     path: String,
 ) -> Result<(), String> {
+    let _operation = ACTIVITY.begin(Kind::Settings, None)?;
     let mut guard = state.0.write().unwrap();
     let target = destination::resolve(&guard.settings, &guard.local_data_dir, &profile, path.as_ref())?;
     if target != std::path::Path::new(&path) {
@@ -988,7 +1062,6 @@ mod install_folder_tests {
             local_data_dir: dir.path().join("local"),
             launcher_folder: dir.path().to_owned(),
             s2_folder: PathBuf::new(), temp_folder: PathBuf::new(),
-            cancel_token: CancelToken::new(),
             settings: serde_json::from_str(r#"{"initialized":true,"download_location":"Z:/old"}"#).unwrap(),
         };
         assert!(state.settings.profile_location("beta").is_none());
@@ -1034,9 +1107,8 @@ mod install_folder_tests {
 }
 
 #[tauri::command]
-fn cancel_task(state: tauri::State<'_, State>) -> Result<(), String> {
-    let state_guard = state.0.read().unwrap();
-    state_guard.cancel_token.cancel();
+fn cancel_task(task_id: String) -> Result<(), String> {
+    ACTIVITY.cancel_task(&task_id);
     Ok(())
 }
 
@@ -1049,7 +1121,7 @@ fn set_tray_notifications_label(app: AppHandle, enabled: bool) {
 // Use Tauri's signed updater directly. The JavaScript check protocol arms a
 // once_global installer callback for each successful poll, so a failed
 // install consumes it and multiple polls can accumulate native installers.
-static LAUNCHER_INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// The same native operation lease also covers launcher self-installation.
 
 #[tauri::command]
 async fn check_launcher_update(app: AppHandle) -> Result<Option<String>, String> {
@@ -1065,16 +1137,82 @@ async fn check_launcher_update(app: AppHandle) -> Result<Option<String>, String>
 }
 
 #[tauri::command]
-async fn install_launcher_update(app: AppHandle) -> Result<(), String> {
-    let _guard = LAUNCHER_INSTALL.try_lock().map_err(|_| "Launcher update already running.")?;
+async fn install_launcher_update(app: AppHandle, state: tauri::State<'_, State>) -> Result<(), String> {
+    let _operation = ACTIVITY.begin(Kind::LauncherUpdate, None)
+        .map_err(|_| "Finish or cancel the current download before updating the launcher.")?;
+    {
+        let guard = state.0.read().unwrap();
+        lifecycle::check_stages(&guard.temp_folder)?;
+        // A restarted GUI must not self-update over an installer/helper that
+        // outlived its previous launcher. Ordinary playing games are allowed.
+        for &profile in S2_PROFILES {
+            let root = guard.settings.destination(&guard.local_data_dir, profile);
+            for folder in [&root, &root.join(destination::NESTED)] {
+                lifecycle::check_helper_writer(folder)?;
+                lifecycle::check_stages(folder)?;
+            }
+        }
+    }
     let update = app.updater().skip_events()
+        .timeout(std::time::Duration::from_secs(300))
         .header("Cache-Control", "no-cache").map_err(|e| e.to_string())?
         .header("Pragma", "no-cache").map_err(|e| e.to_string())?
         .check().await.map_err(|e| e.to_string())?;
     if !update.is_update_available() {
         return Err("Launcher is already up to date.".into());
     }
-    update.download_and_install().await.map_err(|e| e.to_string())
+    update.download_and_install().await.map_err(|e| e.to_string())?;
+    // Do not release the interlock before a separate frontend relaunch IPC.
+    #[cfg(not(windows))]
+    app.restart();
+    Ok(())
+}
+
+fn request_quit(app: &AppHandle) {
+    if let Ok(_exit) = ACTIVITY.begin(Kind::Exit, None) {
+        app.exit(0);
+        return;
+    }
+    let Some(active) = ACTIVITY.current() else { return; };
+    let Some(window) = app.get_window("main") else { return; };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    if !active.can_pause() {
+        tauri::api::dialog::message(Some(&window), "Launcher is working",
+            "Setup or another protected operation is running. Keep the launcher open until it finishes. Closing the window hides it in the tray.");
+        return;
+    }
+    let confirmation = std::sync::Arc::downgrade(&active);
+    drop(active);
+    let app = app.clone();
+    tauri::api::dialog::confirm(Some(&window), "Pause download and quit?",
+        "Quit once the download has stopped safely? Verified game files are kept. Incomplete setup downloads and queued tasks may need to restart. Choose Update or Install again when you reopen the launcher.",
+        move |confirmed| {
+            if !confirmed { return; }
+            if !ACTIVITY.pause_and_quit(&confirmation) {
+                if let Ok(_exit) = ACTIVITY.begin(Kind::Exit, None) { app.exit(0); }
+                if let Some(window) = app.get_window("main") {
+                    tauri::api::dialog::message(Some(&window), "Launcher activity changed",
+                        "The current task changed while confirming Quit. Please check the download and try again.");
+                }
+                return;
+            }
+            tauri::async_runtime::spawn(async move {
+                for _ in 0..300 {
+                    if let Ok(_exit) = ACTIVITY.begin(Kind::Exit, None) {
+                        app.exit(0);
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                ACTIVITY.abort_quit();
+                if let Some(window) = app.get_window("main") {
+                    tauri::api::dialog::message(Some(&window), "Still stopping",
+                        "The launcher could not stop safely yet. Keep it open and try Quit again after the current operation finishes.");
+                }
+            });
+        });
 }
 
 /// Enable or disable a tray "Play" submenu item for a given profile.
@@ -1444,7 +1582,6 @@ fn main() {
             s2_folder: PathBuf::new(),
             launcher_folder: PathBuf::new(),
             temp_folder: PathBuf::new(),
-            cancel_token: CancelToken::new(),
             settings: Default::default(),
         })))
         .system_tray(system_tray)
@@ -1491,9 +1628,7 @@ fn main() {
                     // Tell the frontend to switch language too
                     let _ = app.emit_all("tray-language-changed", lang_code);
                 }
-                "quit" => {
-                    app.exit(0);
-                }
+                "quit" => request_quit(app),
                 _ => {}
             },
             _ => {}
@@ -1516,6 +1651,7 @@ fn main() {
             uninstall,
             exists,
             is_game_running,
+            requires_recovery,
             launch,
             stop_game,
             reveal_folder,
@@ -1602,6 +1738,14 @@ fn main() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Error while running Tauri application.");
+        .build(tauri::generate_context!())
+        .expect("Error while building Tauri application.")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if ACTIVITY.current().is_some_and(|op| op.kind() != Kind::Exit) {
+                    api.prevent_exit();
+                    request_quit(app);
+                }
+            }
+        });
 }

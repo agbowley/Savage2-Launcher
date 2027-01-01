@@ -60,6 +60,7 @@ export class ModDownloadTask extends BaseTask implements IBaseTask {
         // Step 1: Download the mod file
         await invoke("download_mod_file", {
             profile: this.profile,
+            taskId: this.taskUUID,
             modId: this.localModId,
             url: fullUrl,
             filename: this.fileName,

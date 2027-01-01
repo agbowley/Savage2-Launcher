@@ -271,12 +271,13 @@ pub async fn download_mod_file(
     mod_id: String,
     url: String,
     filename: String,
+    task_id: String,
 ) -> Result<String, String> {
-    let (mods_dir, cancel_token) = {
+    let operation = crate::lifecycle::ACTIVITY.begin(crate::lifecycle::Kind::Write, Some(task_id))?;
+    let cancel_token = operation.token();
+    let mods_dir = {
         let inner = state.0.read().map_err(|e| format!("Lock error: {}", e))?;
-        inner.cancel_token.reset();
-        let dir = get_mods_dir_path(&inner, &profile)?;
-        (dir, inner.cancel_token.clone())
+        get_mods_dir_path(&inner, &profile)?
     };
 
     // Create mod-specific subfolder
@@ -305,6 +306,7 @@ pub fn extract_mod_package(
     mod_id: String,
     archive_filename: String,
 ) -> Result<Vec<ExtractedFile>, String> {
+    let _operation = crate::lifecycle::ACTIVITY.begin(crate::lifecycle::Kind::Settings, None)?;
     let mods_dir = {
         let inner = state.0.read().map_err(|e| format!("Lock error: {}", e))?;
         get_mods_dir_path(&inner, &profile)?

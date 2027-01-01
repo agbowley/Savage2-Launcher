@@ -27,7 +27,7 @@ const cancelTask = async (task: IBaseTask) => {
         if (!canCancelPayload(payloads.getState()[task.taskUUID])) return;
         // This is the currently running task — signal the backend to cancel
         try {
-            await invoke("cancel_task");
+            await invoke("cancel_task", { taskId: task.taskUUID });
         } catch (e) {
             console.error("Failed to signal cancel:", e);
         }
@@ -49,15 +49,15 @@ const processNextTask = async () => {
         createPayload(next);
         await next.start();
         removePayload(next);
-        next.onFinish?.();
+        await next.onFinish?.();
     } catch (e) {
         const errorStr = e as string;
         removePayload(next);
         if (errorStr === CANCELLED) {
             // Clean up and call onCancel instead of showing an error
-            next.onCancel?.();
+            await next.onCancel?.();
         } else {
-            next.onError?.(errorStr);
+            await next.onError?.(errorStr);
             showErrorDialog(errorStr);
             console.error(e);
         }
