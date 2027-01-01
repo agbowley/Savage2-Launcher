@@ -349,7 +349,7 @@ async fn download_and_install(
     profile: String,
     zip_urls: Vec<String>,
     sig_urls: Vec<String>
-) -> Result<(), String> {
+) -> Result<Option<app_profile::InstalledRelease>, String> {
     let app_profile = writable_profile(&state, &app_name, &profile, true)?;
     let cancel_token = state.0.read().unwrap().cancel_token.clone();
     cancel_token.reset();
@@ -358,9 +358,7 @@ async fn download_and_install(
         zip_urls,
         sig_urls,
         &cancel_token
-    ).await?;
-
-    Ok(())
+    ).await
 }
 
 #[tauri::command(async)]

@@ -466,21 +466,23 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
                     return;
                 }
                 setVerificationWarning(false);
-                await rememberInstalledVersion(downloadVersion);
+                const completedVersion = task instanceof S2Download
+                    ? task.installedRelease?.version ?? downloadVersion : downloadVersion;
+                await rememberInstalledVersion(completedVersion);
 
                 // Log to download history
                 useDownloadHistory.getState().addEntry({
                     game: "Savage 2",
                     channel: releaseData.channel,
                     type: gameExists ? "update" : "install",
-                    version: downloadVersion,
+                    version: completedVersion,
                     previousVersion: gameExists ? previousVersion : null,
                 });
 
                 // Toast
                 showToast(
                     gameExists ? i18n.t("update_complete") : i18n.t("install_complete"),
-                    i18n.t("savage2_update_body", { name: getTranslatedChannelName(releaseData.channel), version: downloadVersion ?? "" })
+                    i18n.t("savage2_update_body", { name: getTranslatedChannelName(releaseData.channel), version: completedVersion ?? "" })
                 );
 
                 setState(S2States.AVAILABLE);

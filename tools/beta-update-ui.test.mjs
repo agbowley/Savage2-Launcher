@@ -49,8 +49,13 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
                 case "download_and_install":
                     f.installedAt = f.folder;
                     f.fresh = false;
-                    f.installed = f.remote;
-                    f.receipt = f.snapshot;
+                    // The signed setup may follow a newer channel after its
+                    // installer was selected. Native reports the verified result.
+                    f.installed = f.remote = "2.2.7.0";
+                    f.receipt = f.snapshot = "102-1";
+                    return { version: f.installed, snapshot: f.receipt };
+                case "save_installed_version":
+                    if (q.profile === "beta") f.savedVersion = q.version;
                     return null;
                 case "resolve_install_folder": return q.path + "/Savage 2 CE - Beta";
                 case "set_profile_location": f.folder = q.path; return null;
@@ -167,6 +172,8 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
         await modal.getByRole("button", {name:/^Okay(?:\s+Okay)?$/i}).click({timeout:5000});
         await beta("Play").waitFor({timeout:5000});
         assert.equal(await read("installedAt"), "J:/Games/Savage 2 CE - Beta");
+        assert.equal(await read("savedVersion"), "2.2.7.0", "remember actual signed installed version, not the original selection");
+        assert.equal(await read("receipt"), "102-1");
         assert.deepEqual(pageErrors,[]);
     } finally { await browser.close(); }
 });

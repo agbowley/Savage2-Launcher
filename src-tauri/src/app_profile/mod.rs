@@ -22,6 +22,8 @@ mod update_progress;
 mod silent_setup;
 #[cfg(windows)]
 mod setup_space;
+#[cfg(windows)]
+mod setup_reconcile;
 
 /// Optional parameters for launching with a server connection.
 #[derive(Default, Clone, Debug, serde::Deserialize)]
@@ -64,6 +66,13 @@ pub struct PatchResult {
     pub skipped: Vec<String>,
 }
 
+/// Actual signed release installed by a successful Windows beta setup.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct InstalledRelease {
+    pub version: String,
+    pub snapshot: String,
+}
+
 #[async_trait]
 pub trait AppProfile {
     async fn download_and_install(
@@ -72,7 +81,7 @@ pub trait AppProfile {
         zip_urls: Vec<String>,
         sig_urls: Vec<String>,
         cancel_token: &CancelToken
-    ) -> Result<(), String>;
+    ) -> Result<Option<InstalledRelease>, String>;
 
     /// Patch-update the existing installation using a remote manifest.
     /// Only downloads files that are new or changed compared to the local install.

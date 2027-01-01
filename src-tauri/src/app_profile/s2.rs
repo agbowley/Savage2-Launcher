@@ -397,17 +397,12 @@ impl S2AppProfile {
 
     /// The pinned, verified NSIS executable
     /// runs silently. It may report status but does not decide update success.
+    #[cfg(target_os = "windows")]
     async fn run_nsis_installer(
         &self, app: &tauri::AppHandle, installer_path: &Path,
         installer_url: &str, cancel: &CancelToken,
-    ) -> Result<(), String> {
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (app, installer_path, installer_url, cancel);
-            Err("NSIS installers are only supported on Windows.".into())
-        }
-
-        #[cfg(target_os = "windows")]
+        selected: Option<super::setup_reconcile::SignedIndex>,
+    ) -> Result<Option<super::InstalledRelease>, String> {
         {
             let install_dir = self.get_folder();
             let installer = installer_path.to_str().ok_or("Invalid installer path")?.to_owned();
@@ -439,12 +434,18 @@ impl S2AppProfile {
                         "state": "installing", "current": 0, "total": 0,
                         "canCancel": false, "setupStep": "finishing",
                     }));
-                    if beta::needs_repair(&install_dir, &expected)
-                        || !install_dir.join(Self::exec_name()?).is_file() {
-                        return Err("Beta setup did not verify the selected build in this folder. Retry in the same folder.".into());
-                    }
+                    let key = super::setup_reconcile::public_key()?;
+                    let actual = match selected.as_ref() {
+                        Some(selected) if selected.snapshot == expected =>
+                            super::setup_reconcile::reconcile(&install_dir, selected, &key)?,
+                        Some(_) => return Err("Setup selection changed before verification.".into()),
+                        None => super::setup_reconcile::reconcile_exact(&install_dir, &expected, &key)?,
+                    };
+                    return Ok(Some(super::InstalledRelease {
+                        version: actual.version, snapshot: actual.snapshot,
+                    }));
                 }
-                Ok(())
+                Ok(None)
             }).await.map_err(|e| format!("Task join error: {e}"))?
         }
     }
@@ -747,14 +748,23 @@ impl AppProfile for S2AppProfile {
         zip_urls: Vec<String>,
         sig_urls: Vec<String>,
         cancel_token: &CancelToken
-    ) -> Result<(), String> {
+    ) -> Result<Option<super::InstalledRelease>, String> {
         let zip_url = zip_urls.first().ok_or("Did not get any download URLs.")?;
         let sig_url = sig_urls.first();
         #[cfg(windows)]
+        let mut installed_release = None;
+        #[cfg(not(windows))]
+        let installed_release = None;
+        #[cfg(windows)]
+        let mut selected = None;
+        #[cfg(windows)]
+        let mut checked_manifest = None;
+        #[cfg(windows)]
         if self.beta && zip_url.ends_with(".exe") {
-            if let Some(message) = beta::space_message(&self.root_folder, zip_url, cancel_token).await {
-                return Err(message);
-            }
+            let preflight = beta::space_preflight(&self.root_folder, zip_url, cancel_token).await;
+            if let Some(message) = preflight.message { return Err(message); }
+            selected = preflight.selected;
+            checked_manifest = preflight.checked_manifest;
             if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
         }
         let installer_hash = if self.beta {
@@ -779,7 +789,20 @@ impl AppProfile for S2AppProfile {
             let staging = tempfile::tempdir_in(&self.temp_folder)
                 .map_err(|e| format!("Cannot stage setup in {}: {e}", self.temp_folder.display()))?;
             let installer_path = &staging.path().join(installer_filename);
-            download(Some(app), &zip_url, &installer_path, Some(cancel_token)).await?;
+            let transfer = download(Some(app), &zip_url, &installer_path, Some(cancel_token));
+            #[cfg(windows)]
+            {
+                let target = async {
+                    if self.beta && selected.is_none() {
+                        beta::selected_setup_index(zip_url, cancel_token).await
+                    } else { None }
+                };
+                let (result, signed) = futures_util::future::join(transfer, target).await;
+                result?;
+                if selected.is_none() { selected = signed; }
+            }
+            #[cfg(not(windows))]
+            transfer.await?;
             if installer_hash.is_some() {
                 let _ = app.emit_all("progress_info", ProgressPayload {
                     state: "verifying".into(), current: 0, total: 0,
@@ -838,7 +861,18 @@ impl AppProfile for S2AppProfile {
                 std::fs::create_dir_all(&install_dir)
                     .map_err(|e| format!("Failed to create install directory.\n{:?}", e))?;
 
-                self.run_nsis_installer(app, installer_path, &zip_url, cancel_token).await?;
+                #[cfg(windows)]
+                {
+                    if let (Some(manifest), Some(target)) = (checked_manifest, selected.as_ref()) {
+                        if let Some(message) = beta::staged_setup_space(&install_dir, manifest, &target.snapshot, cancel_token).await {
+                            return Err(message);
+                        }
+                    }
+                    if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
+                    installed_release = self.run_nsis_installer(app, installer_path, &zip_url, cancel_token, selected).await?;
+                }
+                #[cfg(not(windows))]
+                return Err("NSIS installers are only supported on Windows.".into());
             }
 
             // Clean up installer
@@ -920,7 +954,7 @@ impl AppProfile for S2AppProfile {
             self.install().await?;
         }
 
-        Ok(())
+        Ok(installed_release)
     }
 
     fn log_message(&self, message: &str) {

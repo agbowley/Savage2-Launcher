@@ -26,6 +26,7 @@ export abstract class S2Task extends BaseTask {
 export class S2Download extends S2Task implements IBaseTask {
     zipUrl: string;
     sigUrl?: string;
+    installedRelease?: { version: string; snapshot: string };
 
     constructor(zipUrl: string, sigUrl: string | undefined, channel: ReleaseChannels,
         profile: string, onFinish: () => void) {
@@ -42,12 +43,13 @@ export class S2Download extends S2Task implements IBaseTask {
             sigUrls = [ this.sigUrl ];
         }
 
-        return await invoke("download_and_install", {
+        const actual = await invoke<{ version: string; snapshot: string } | null>("download_and_install", {
             appName: "Savage 2",
             profile: this.profile,
             zipUrls: [ this.zipUrl ],
             sigUrls: sigUrls,
         });
+        this.installedRelease = actual ?? undefined;
     }
 }
 

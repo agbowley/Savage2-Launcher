@@ -119,76 +119,95 @@ pub async fn installer_hash(url: &str, cancel: &CancelToken) -> Result<String, S
 /// Only a verified Windows snapshot may reject a setup for insufficient space.
 /// Unknown/old publications, missing pins or slow mirrors fall back to normal
 /// NSIS. The installer still makes its own authoritative integrity/space check.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn checked_space_manifest(
-    id: &str,
-    idx: &[u8],
-    sig: &[u8],
-    raw: &[u8],
-    key: &[u8],
+    id: &str, idx: &[u8], sig: &[u8], raw: &[u8], key: &[u8],
 ) -> Option<Manifest> {
-    use ring::signature::{UnparsedPublicKey, ED25519};
-    UnparsedPublicKey::new(&ED25519, key)
-        .verify(idx, sig)
-        .ok()?;
-    let i: serde_json::Value = serde_json::from_slice(idx).ok()?;
-    if i["schema"] != 1
-        || i["platform"] != "windows"
-        || i["channel"] != "beta"
-        || i["snapshot"] != id
-        || i["manifest"].as_str()? != hex::encode(Sha256::digest(raw))
-    {
-        return None;
-    }
-    let m: Manifest = serde_json::from_slice(raw).ok()?;
-    (i["version"] == m.version
-        && m.files.contains_key("savage2.exe")
-        && m.files.contains_key("s2-update.exe")
-        && m.files.contains_key("game/resources0.s2z"))
-    .then_some(m)
+    super::setup_reconcile::SignedIndex::verify(Some(id), idx, sig, key)
+        .ok()?.manifest(raw).ok()
 }
+
 #[cfg(windows)]
-pub(super) async fn space_message(root: &Path, url: &str, cancel: &CancelToken) -> Option<String> {
-    let free = super::setup_space::available(root)?;
-    // Only a performance shortcut, never an installation requirement. Larger
-    // releases and unexpected disk changes are always checked by the installer.
-    if free > 32_u64 << 30 {
-        return None;
+#[derive(Default)]
+pub(super) struct SetupPreflight {
+    pub selected: Option<super::setup_reconcile::SignedIndex>,
+    pub checked_manifest: Option<Manifest>,
+    pub message: Option<String>,
+}
+
+#[cfg(windows)]
+pub(super) async fn space_preflight(root: &Path, url: &str, cancel: &CancelToken) -> SetupPreflight {
+    async fn run(root: &Path, url: &str, cancel: &CancelToken) -> Option<SetupPreflight> {
+        let free = super::setup_space::available(root)?;
+        if free > 32_u64 << 30 { return None; }
+        let id = installer_snapshot(url).ok()?;
+        let base = url.strip_suffix(INSTALLER)?;
+        let client = client().ok()?;
+        let key = super::setup_reconcile::public_key().ok()?;
+        let idx_url = format!("{base}update-v2.json");
+        let sig_url = format!("{base}update-v2.sig");
+        let manifest_url = format!("{base}manifest.json");
+        let channel_url = "https://masterserver1.talesofnewerth.com/wb6/i686/beta/release.json";
+        let (idx, sig, raw, channel) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            futures_util::try_join!(
+                get(&client, &idx_url, 1 << 19, cancel, |_| {}),
+                get(&client, &sig_url, 64, cancel, |_| {}),
+                get(&client, &manifest_url, 8 << 20, cancel, |_| {}),
+                get(&client, channel_url, 4096, cancel, |_| {})
+            )
+        }).await.ok()?.ok()?;
+        let selected = super::setup_reconcile::SignedIndex::verify(Some(&id), &idx, &sig, &key).ok()?;
+        let current = serde_json::from_slice::<serde_json::Value>(&channel).ok()
+            .and_then(|v| v["snapshot"].as_str().map(str::to_owned));
+        // A stale tile must not reject a different build. Keep the verified
+        // selected identity for eventual completion reconciliation.
+        let checked_manifest = if current.as_deref() == Some(id.as_str()) {
+            selected.manifest(&raw).ok()
+        } else { None };
+        let message = if let Some(manifest) = checked_manifest.clone() {
+            let root = root.to_owned();
+            tokio::task::spawn_blocking(move || super::setup_space::shortfall(&root, &manifest))
+                .await.ok().flatten()
+        } else { None };
+        Some(SetupPreflight { selected: Some(selected), checked_manifest, message })
     }
+    run(root, url, cancel).await.unwrap_or_default()
+}
+
+/// The launcher setup file may share the game volume. Recheck an already
+/// authenticated lower bound after it was staged. Only a newly proven
+/// shortfall needs a fresh tiny current pointer; don't block a rollover.
+#[cfg(windows)]
+pub(super) async fn staged_setup_space(root: &Path, manifest: Manifest, id: &str, cancel: &CancelToken) -> Option<String> {
+    let root = root.to_owned();
+    let message = tokio::task::spawn_blocking(move || super::setup_space::shortfall(&root, &manifest))
+        .await.ok().flatten()?;
+    let client = client().ok()?;
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(3), get(&client,
+        "https://masterserver1.talesofnewerth.com/wb6/i686/beta/release.json", 4096, cancel, |_| {}))
+        .await.ok()?.ok()?;
+    let current: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    (current["snapshot"].as_str() == Some(id)).then_some(message)
+}
+
+/// Two small immutable reads, overlapped with the setup transfer when the
+/// space preflight did not already authenticate them. Failure leaves the old
+/// exact-snapshot completion rule in place.
+#[cfg(windows)]
+pub(super) async fn selected_setup_index(url: &str, cancel: &CancelToken) -> Option<super::setup_reconcile::SignedIndex> {
     let id = installer_snapshot(url).ok()?;
     let base = url.strip_suffix(INSTALLER)?;
     let client = client().ok()?;
-    let key = hex::decode(
-        include_str!("../../recovery/pins.txt")
-            .lines()
-            .find_map(|s| s.strip_prefix("public_key="))?,
-    )
-    .ok()?;
+    let key = super::setup_reconcile::public_key().ok()?;
     let idx_url = format!("{base}update-v2.json");
     let sig_url = format!("{base}update-v2.sig");
-    let manifest_url = format!("{base}manifest.json");
-    let channel_url = "https://masterserver1.talesofnewerth.com/wb6/i686/beta/release.json";
-    let (idx, sig, raw, channel) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let (idx, sig) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         futures_util::try_join!(
             get(&client, &idx_url, 1 << 19, cancel, |_| {}),
-            get(&client, &sig_url, 64, cancel, |_| {}),
-            get(&client, &manifest_url, 8 << 20, cancel, |_| {}),
-            get(&client, channel_url, 4096, cancel, |_| {})
+            get(&client, &sig_url, 64, cancel, |_| {})
         )
-    })
-    .await
-    .ok()?
-    .ok()?;
-    // The NSIS helper follows the mutable channel. A stale tile must not reject a different build.
-    let current: serde_json::Value = serde_json::from_slice(&channel).ok()?;
-    if current["snapshot"].as_str() != Some(id.as_str()) {
-        return None;
-    }
-    let m = checked_space_manifest(&id, &idx, &sig, &raw, &key)?;
-    let root = root.to_owned();
-    tokio::task::spawn_blocking(move || super::setup_space::shortfall(&root, &m))
-        .await
-        .ok()?
+    }).await.ok()?.ok()?;
+    super::setup_reconcile::SignedIndex::verify(Some(&id), &idx, &sig, &key).ok()
 }
 
 #[cfg(all(windows, test))]
