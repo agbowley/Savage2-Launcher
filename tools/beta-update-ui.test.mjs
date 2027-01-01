@@ -34,7 +34,14 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
             f.poll = () => { for (const cb of [...f.polls]) cb(); };
             const ipc = async q => {
                 switch(q.cmd) {
-                case "requires_recovery": return q.profile === "beta" && !!f.dirty;
+                case "requires_recovery":
+                    if (q.profile === "beta" && f.recoveryReadFails) throw Error("Recovery marker temporarily unreadable");
+                    return q.profile === "beta" && !!f.dirty;
+                case "set_tray_play_enabled":
+                    if (q.profile === "beta") f.trayPlay=q.enabled;
+                    return null;
+                case "verify_files": return q.profile==="beta" && !!f.needsRepair;
+                case "launch": f.launches=(f.launches??0)+1; return null;
                 case "get_installed_version": case "detect_installed_version": {
                     if (q.profile === "beta" && f.dirty) return null;
                     const version = q.profile === "beta" ? f.installed : "1.0.0.0";
@@ -63,11 +70,13 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
                 case "set_profile_location": f.folder = q.path; return null;
                 case "get_install_path": case "get_download_location": case "get_profile_location": return f.folder ?? "/fixture";
                 case "patch_update":
-                    if (q.profile !== "beta" || !q.manifestUrl.endsWith((f.dirty ? "/102-1/" : "/101-1/") + "manifest.json")) throw Error("unexpected patch");
+                    if (q.profile !== "beta" || !q.manifestUrl.endsWith((f.dirty || f.needsRepair ? "/102-1/" : "/101-1/") + "manifest.json")) throw Error("unexpected patch");
                     if (typeof q.taskId !== "string" || !q.taskId) throw Error("native cancellation requires task identity");
                     f.patches++;
-                    await new Promise(resolve => { f.finish = resolve; });
-                    f.installed = f.remote; f.receipt = f.snapshot; f.dirty = false;
+                    if(f.needsRepair) f.dirty=true;
+                    const success=await new Promise(resolve => { f.finish=(success=true) => resolve(success); });
+                    if(!success) throw "CANCELLED";
+                    f.installed = f.remote; f.receipt = f.snapshot; f.dirty = false; f.needsRepair=false;
                     return { repaired:["fixture"], skipped:[] };
                 case "tauri": {
                     const m = q.message;
@@ -191,6 +200,25 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
         await page.evaluate(() => window.fixture.finish());
         await beta("Play").waitFor({timeout:5000});
         assert.equal(await read("dirty"),false);
+        await page.waitForFunction(()=>window.fixture.trayPlay===true);
+        // A repair started from Play can be cancelled after the native dirty
+        // marker exists. Even when that local marker read fails, never enable
+        // Play/tray Play until a later successful repair.
+        await page.evaluate(() => { window.fixture.needsRepair=true; window.fixture.finish=null; });
+        await beta("Play").locator("..").locator("button[aria-haspopup=menu]").click();
+        await page.getByRole("menuitem",{name:/verify installation/i}).click();
+        await page.waitForFunction(()=>!!window.fixture.finish);
+        await page.evaluate(() => { window.fixture.recoveryReadFails=true; window.fixture.finish(false); });
+        await beta("Update").waitFor({timeout:5000});
+        await page.waitForFunction(()=>window.fixture.trayPlay===false);
+        assert.equal(await beta("Play").count(),0);
+        assert.equal(await read("launches")??0,0);
+        await page.evaluate(() => { window.fixture.recoveryReadFails=false; window.fixture.finish=null; });
+        await beta("Update").click();
+        await page.waitForFunction(()=>!!window.fixture.finish);
+        await page.evaluate(()=>window.fixture.finish());
+        await beta("Play").waitFor({timeout:5000});
+        await page.waitForFunction(()=>window.fixture.trayPlay===true);
         assert.deepEqual(pageErrors,[]);
     } finally { await browser.close(); }
 });

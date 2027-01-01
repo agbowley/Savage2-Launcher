@@ -155,6 +155,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
     const [downloadLocation, setDownloadLocation] = useState<string | null>(null);
     const [releaseDate, setReleaseDate] = useState<string | null>(null);
     const [verificationWarning, setVerificationWarning] = useState(false);
+    const [recoveryRequired, setRecoveryRequired] = useState(true);
     const isIdle = isIdleState(state);
     // Retry a failed status read automatically, but never clear a failed user
     // install/verification task or resume its download without consent.
@@ -169,9 +170,11 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         const args = { appName: "Savage 2", profile };
         let exists: boolean | undefined;
         let installed: string | null = null;
-        let recovering = false;
+        let recovering = true;
         try {
-            recovering = await invoke<boolean>("requires_recovery", { profile });
+            recovering = !!await invoke<boolean>("requires_recovery", { profile });
+            if (token !== generation.current) return;
+            setRecoveryRequired(recovering);
             exists = await invoke<boolean>("exists", args);
             installed = exists ? await invoke<string | null>(
                 manual ? "detect_installed_version" : "get_installed_version", args) : null;
@@ -199,11 +202,16 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             }
         } catch (e) {
             if (token !== generation.current) return;
+            setRecoveryRequired(recovering);
             // A temporary failure must not turn a known Update into Play. On
             // first load keep offline play available if existence was confirmed.
             if (exists === undefined) {
-                statusReadFailed.current = true;
-                transition(S2States.ERROR);
+                // After a cancelled/failed repair, a temporary marker read
+                // failure must not erase the conservative Update decision.
+                if (!(recovering && phase.current === S2States.UPDATE_AVAILABLE)) {
+                    statusReadFailed.current = true;
+                    transition(S2States.ERROR);
+                }
             } else if (recovering && exists) {
                 setInstalledVersion(installed);
                 transition(S2States.UPDATE_AVAILABLE);
@@ -240,9 +248,9 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
 
     // Sync the tray "Play" submenu item enabled state with install status
     useEffect(() => {
-        const playable = state === S2States.AVAILABLE || state === S2States.UPDATE_AVAILABLE;
+        const playable = !recoveryRequired && (state === S2States.AVAILABLE || state === S2States.UPDATE_AVAILABLE);
         invoke("set_tray_play_enabled", { profile, enabled: playable }).catch(() => {});
-    }, [state, profile]);
+    }, [state, profile, recoveryRequired]);
 
     // Listen for the game-exited event from the backend to transition out of PLAYING
     useEffect(() => {
@@ -255,6 +263,14 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         return () => { unlisten.then(fn => fn()); };
     }, [profile]);
 
+    const recoveryAfterCancellation = async () => {
+        // A cancelled repair can already have replaced some files. Never
+        // infer Play from cancellation or a failed local recovery read.
+        const recovering = await invoke<boolean>("requires_recovery", { profile }).catch(() => true);
+        setRecoveryRequired(!!recovering);
+        setState(recovering ? S2States.UPDATE_AVAILABLE : S2States.AVAILABLE);
+    };
+
     const rememberInstalledVersion = async (version: string | null) => {
         if (!version) return;
         try {
@@ -263,6 +279,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             if (await invoke<boolean>("requires_recovery", { profile })) throw e;
             console.error("Failed to save installed version:", e);
         }
+        setRecoveryRequired(false);
         setLatestVersion(version);
         setInstalledVersion(version);
     };
@@ -344,7 +361,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         } catch (e) {
             const errMsg = e as string;
             if (errMsg === "CANCELLED") {
-                setState(S2States.AVAILABLE);
+                await recoveryAfterCancellation();
                 return;
             }
             setState(S2States.ERROR);
@@ -405,7 +422,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         } catch (e) {
             const errMsg = e as string;
             if (errMsg === "CANCELLED") {
-                setState(S2States.AVAILABLE);
+                await recoveryAfterCancellation();
                 return;
             }
             setState(S2States.ERROR);
@@ -497,6 +514,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             };
 
             const onError = async () => {
+                setRecoveryRequired(!!await invoke<boolean>("requires_recovery", { profile }).catch(() => true));
                 try {
                     const stillExists = await invoke("exists", { appName: "Savage 2", profile });
                     setState(stillExists ? S2States.UPDATE_AVAILABLE : S2States.NEW_UPDATE);
@@ -506,6 +524,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             };
 
             const onCancel = async () => {
+                setRecoveryRequired(!!await invoke<boolean>("requires_recovery", { profile }).catch(() => true));
                 try {
                     const stillExists = await invoke("exists", { appName: "Savage 2", profile });
                     setState(stillExists ? S2States.UPDATE_AVAILABLE : S2States.NEW_UPDATE);
@@ -635,7 +654,7 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
         } catch (e) {
             const errMsg = e as string;
             if (errMsg === "CANCELLED") {
-                setState(S2States.AVAILABLE);
+                await recoveryAfterCancellation();
                 return;
             }
             setState(S2States.ERROR);
