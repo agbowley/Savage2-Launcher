@@ -1051,12 +1051,21 @@ impl AppProfile for S2AppProfile {
         }
 
         if self.beta {
-            if let Some(entry) = manifest.files.get(beta::HELPER) {
-                let bootstrap = beta::bootstrap(app, &game_folder, &manifest_url, entry, &client, cancel_token).await?;
+            #[cfg(windows)]
+            {
+                let entry = beta::verified_bootstrap_entry(&manifest_url, manifest_text.as_bytes(), &client, cancel_token).await?;
+                let bootstrap = beta::bootstrap(app, &game_folder, &manifest_url, &entry, &client, cancel_token).await?;
                 return beta::run(game_folder, &manifest_url, app, cancel_token, bootstrap).await;
             }
-            if beta::managed_install(&game_folder) || beta::executable(&game_folder).exists() {
-                return Err("Signed beta updater missing from release.".into());
+            #[cfg(not(windows))]
+            {
+                if let Some(entry) = manifest.files.get(beta::HELPER) {
+                    let bootstrap = beta::bootstrap(app, &game_folder, &manifest_url, entry, &client, cancel_token).await?;
+                    return beta::run(game_folder, &manifest_url, app, cancel_token, bootstrap).await;
+                }
+                if beta::managed_install(&game_folder) || beta::executable(&game_folder).exists() {
+                    return Err("Signed beta updater missing from release.".into());
+                }
             }
         }
 

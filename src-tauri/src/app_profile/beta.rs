@@ -227,6 +227,10 @@ fn disk_preflight_accepts_only_matching_signed_windows_beta_manifest() {
     let orig = serde_json::to_vec(&i).unwrap();
     let sig = kp.sign(&orig);
     assert!(checked_space_manifest("123-1", &orig, sig.as_ref(), &raw, key).is_some());
+    assert_eq!(checked_bootstrap_entry("123-1", &orig, sig.as_ref(), &raw, key).unwrap().size, 1);
+    assert!(checked_bootstrap_entry("123-2", &orig, sig.as_ref(), &raw, key).is_err());
+    assert!(checked_bootstrap_entry("123-1", &orig, &[0;64], &raw, key).is_err());
+    assert!(checked_bootstrap_entry("123-1", &orig, sig.as_ref(), b"changed", key).is_err());
     assert!(checked_space_manifest("124-1", &orig, sig.as_ref(), &raw, key).is_none());
     assert!(checked_space_manifest("123-1", &orig, &[0; 64], &raw, key).is_none());
     assert!(checked_space_manifest("123-1", &orig, sig.as_ref(), b"changed", key).is_none());
@@ -383,6 +387,13 @@ fn installed_helper(root: &Path) -> Result<PathBuf, String> {
     if !metadata.is_file() {
         return Err("Expected a regular beta updater executable.".into());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err("Expected a regular beta updater, not a reparse point.".into());
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -421,9 +432,22 @@ fn seed_helper(
     temp.as_file().sync_all().map_err(|e| io_message("Cannot save beta updater stage", &e))?;
     // Do not retry via a different helper if Windows has just reported a
     // security block on the installed helper. Never overwrite an unknown helper.
-    let existing = match executable(root).metadata() {
-        Ok(_) => true,
-        Err(e) if security_io_code(cfg!(windows), &e).is_some() =>
+    let path = executable(root);
+    let current = if cfg!(windows) { path.symlink_metadata() } else { path.metadata() };
+    let existing = match current {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+                    return Err("Cannot repair a non-regular beta updater.".into());
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = meta;
+            true
+        }
+        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::NotFound =>
             return Err(io_message("Cannot inspect beta updater", &e)),
         Err(_) => false,
     };
@@ -443,6 +467,34 @@ fn seed_helper(
     Ok(None)
 }
 
+/// A Windows recovery must authenticate the exact immutable manifest
+/// before choosing or executing its official helper. No unsigned fallback.
+#[cfg(windows)]
+fn checked_bootstrap_entry(
+    id: &str, index: &[u8], signature: &[u8], manifest: &[u8], key: &[u8],
+) -> Result<ManifestFile, String> {
+    let authenticated = super::setup_reconcile::SignedIndex::verify(Some(id), index, signature, key)?;
+    authenticated.manifest(manifest)?.files.remove(HELPER)
+        .filter(|entry| entry.size > 0 && entry.size <= 32 << 20)
+        .ok_or_else(|| "Signed beta updater missing or invalid in the selected release.".into())
+}
+
+#[cfg(windows)]
+pub(super) async fn verified_bootstrap_entry(
+    manifest_url: &str, raw: &[u8], client: &reqwest::Client, cancel: &CancelToken,
+) -> Result<ManifestFile, String> {
+    let id = snapshot(manifest_url)?;
+    let base = manifest_url.strip_suffix("manifest.json").ok_or("Invalid beta manifest URL.")?;
+    let idx_url = format!("{base}update-v2.json");
+    let sig_url = format!("{base}update-v2.sig");
+    let key = super::setup_reconcile::public_key()?;
+    let (index, signature) = futures_util::try_join!(
+        get(client, &idx_url, 1 << 19, cancel, |_| {}),
+        get(client, &sig_url, 64, cancel, |_| {})
+    )?;
+    checked_bootstrap_entry(id, &index, &signature, raw, &key)
+}
+
 pub async fn bootstrap(
     app: &tauri::AppHandle,
     root: &Path,
@@ -457,10 +509,19 @@ pub async fn bootstrap(
     }
     let path = executable(root);
     match path.symlink_metadata() {
-        Ok(m) if m.is_file() && m.len() == entry.size => {
-            if helper_sha256(&path,cancel)? == entry.sha256 { return Ok(None); }
+        Ok(m) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if !m.is_file() || m.file_attributes() & 0x400 != 0 {
+                    return Err("Cannot repair a non-regular beta updater.".into());
+                }
+            }
+            if m.is_file() && m.len() == entry.size && helper_sha256(&path,cancel)? == entry.sha256 {
+                return Ok(None);
+            }
         }
-        Err(e) if security_io_code(cfg!(windows), &e).is_some() =>
+        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::NotFound =>
             return Err(io_message("Cannot inspect beta updater", &e)),
         _ => {}
     }
@@ -812,6 +873,19 @@ mod tests {
             bytes
         );
         assert_eq!(root.read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bootstrap_preserves_non_regular_existing_helper() {
+        let dir=tempfile::tempdir().unwrap();
+        let root=dir.path();
+        let bytes=b"official fixture";
+        let entry=ManifestFile { size:bytes.len() as u64,sha256:hex::encode(Sha256::digest(bytes)) };
+        std::fs::create_dir(executable(root)).unwrap();
+        assert!(seed_helper(root,bytes,&entry).is_err());
+        assert!(executable(root).is_dir());
+        assert_eq!(root.read_dir().unwrap().count(),1);
     }
 
     #[test]
