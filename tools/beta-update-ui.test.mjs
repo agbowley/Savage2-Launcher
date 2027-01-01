@@ -34,7 +34,9 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
             f.poll = () => { for (const cb of [...f.polls]) cb(); };
             const ipc = async q => {
                 switch(q.cmd) {
+                case "requires_recovery": return q.profile === "beta" && !!f.dirty;
                 case "get_installed_version": case "detect_installed_version": {
+                    if (q.profile === "beta" && f.dirty) return null;
                     const version = q.profile === "beta" ? f.installed : "1.0.0.0";
                     // Model reads from disk returning after faster existence checks.
                     if (f.patches && q.profile === "beta") await new Promise(r => setTimeout(r,40));
@@ -61,10 +63,11 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
                 case "set_profile_location": f.folder = q.path; return null;
                 case "get_install_path": case "get_download_location": case "get_profile_location": return f.folder ?? "/fixture";
                 case "patch_update":
-                    if (q.profile !== "beta" || !q.manifestUrl.endsWith("/101-1/manifest.json")) throw Error("unexpected patch");
+                    if (q.profile !== "beta" || !q.manifestUrl.endsWith((f.dirty ? "/102-1/" : "/101-1/") + "manifest.json")) throw Error("unexpected patch");
+                    if (typeof q.taskId !== "string" || !q.taskId) throw Error("native cancellation requires task identity");
                     f.patches++;
                     await new Promise(resolve => { f.finish = resolve; });
-                    f.installed = f.remote; f.receipt = f.snapshot;
+                    f.installed = f.remote; f.receipt = f.snapshot; f.dirty = false;
                     return { repaired:["fixture"], skipped:[] };
                 case "tauri": {
                     const m = q.message;
@@ -174,6 +177,20 @@ test("Beta: old install -> Update -> Play without navigation, polling and cross-
         assert.equal(await read("installedAt"), "J:/Games/Savage 2 CE - Beta");
         assert.equal(await read("savedVersion"), "2.2.7.0", "remember actual signed installed version, not the original selection");
         assert.equal(await read("receipt"), "102-1");
+
+        // Model a durable marker left by a terminated GUI, where the new
+        // executable already matches the latest version but other files do not.
+        await page.evaluate(() => { window.fixture.dirty=true; window.fixture.offline=true; });
+        await tick();
+        await beta("Update").waitFor({timeout:5000});
+        assert.equal(await beta("Play").count(),0,"offline interrupted install must not become Play");
+        await page.evaluate(() => { window.fixture.offline=false; window.fixture.finish=null; });
+        await tick();
+        await beta("Update").click();
+        await page.waitForFunction(() => !!window.fixture.finish);
+        await page.evaluate(() => window.fixture.finish());
+        await beta("Play").waitFor({timeout:5000});
+        assert.equal(await read("dirty"),false);
         assert.deepEqual(pageErrors,[]);
     } finally { await browser.close(); }
 });

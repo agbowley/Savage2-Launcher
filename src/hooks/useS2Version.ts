@@ -204,6 +204,9 @@ export const useChannelController = (releaseData: ExtendedReleaseData): S2Versio
             if (exists === undefined) {
                 statusReadFailed.current = true;
                 transition(S2States.ERROR);
+            } else if (recovering && exists) {
+                setInstalledVersion(installed);
+                transition(S2States.UPDATE_AVAILABLE);
             } else if (phase.current === S2States.CHECKING) {
                 setInstalledVersion(installed);
                 transition(exists ? (recovering ? S2States.UPDATE_AVAILABLE : S2States.AVAILABLE) : S2States.NEW_UPDATE);
