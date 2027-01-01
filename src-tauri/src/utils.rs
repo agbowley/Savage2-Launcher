@@ -40,25 +40,31 @@ fn friendly_io_error(err: &std::io::Error) -> String {
     err.to_string()
 }
 
-pub fn enrich_io_error(base_msg: &str, err: &std::io::Error) -> String {
-    #[cfg(target_os = "windows")]
-    {
-        // 5 = ERROR_ACCESS_DENIED, 32 = ERROR_SHARING_VIOLATION
-        let raw = err.raw_os_error().unwrap_or(0);
-        if raw == 5 || raw == 32 {
-            return format!(
-                "{}\n\n{}\n\n\
-                Possible causes:\n\
-                • Windows Controlled Folder Access (ransomware protection) is blocking writes\n\
-                • The folder is in a protected location (e.g. Program Files)\n\
-                • Another program has the file locked\n\n\
-                Try adding the Savage 2 Launcher to the Controlled Folder Access allow-list \
-                in Windows Security, or choose an install location under your user directory.",
-                base_msg, friendly_io_error(err)
-            );
-        }
+#[derive(Debug, PartialEq, Eq)]
+enum IoFailure { Space, Busy, Permission, Security, Other }
+
+fn classify_io(platform:&str,kind:std::io::ErrorKind,code:Option<i32>)->IoFailure {
+    use std::io::ErrorKind;
+    match (platform,code) {
+        ("windows",Some(225|226)) => IoFailure::Security,
+        ("windows",Some(39|112)) | ("linux",Some(28|122)) => IoFailure::Space,
+        ("windows",Some(32|33)) | ("linux",Some(16|26)) => IoFailure::Busy,
+        ("windows",Some(5)) => IoFailure::Permission,
+        _ if kind==ErrorKind::StorageFull => IoFailure::Space,
+        _ if kind==ErrorKind::PermissionDenied => IoFailure::Permission,
+        _ => IoFailure::Other,
     }
-    format!("{}\n{}", base_msg, friendly_io_error(err))
+}
+pub fn enrich_io_error(base_msg: &str, err: &std::io::Error) -> String {
+    let hint=match classify_io(std::env::consts::OS,err.kind(),err.raw_os_error()) {
+        IoFailure::Space => "The destination drive is full or its quota has been exceeded. Free space or choose another drive, then retry.",
+        IoFailure::Busy => "The file is in use. Close the game or let the existing setup finish, then retry.",
+        IoFailure::Permission => "The destination cannot be written with current permissions. Choose a writable installation folder or check its permissions.",
+        IoFailure::Security => "Windows Security blocked or removed the file. Keep protection enabled and the file quarantined; check Protection History for the detection and contact support. Do not restore or allow it.",
+        IoFailure::Other => "",
+    };
+    if hint.is_empty(){format!("{base_msg}\n{}",friendly_io_error(err))}
+    else {format!("{base_msg}\n{}\n\n{hint}",friendly_io_error(err))}
 }
 
 // Query the volume holding this file, which may differ from the game or
@@ -156,7 +162,7 @@ pub async fn download(
         let mut last_report = std::time::Instant::now();
         let mut stream = download.bytes_stream();
         while let Some(chunk) = download_read(cancel_token, async { stream.next().await.transpose() }).await? {
-            file.write_all(&chunk).map_err(|e| format!("Cannot write {}. Check the drive and free space. {e}", output_path.display()))?;
+            file.write_all(&chunk).map_err(|e| enrich_io_error(&format!("Cannot write {}.", output_path.display()),&e))?;
             current += chunk.len() as u64;
             if last_report.elapsed() >= std::time::Duration::from_millis(150) {
                 report(current, total);
@@ -166,7 +172,7 @@ pub async fn download(
         if current == 0 || (total != 0 && current != total) {
             return Err(format!("The response from `{}` was empty or incomplete.", url));
         }
-        file.flush().map_err(|e| format!("Failed to flush downloaded file. {e}"))?;
+        file.flush().map_err(|e| enrich_io_error("Failed to flush downloaded file.",&e))?;
         report(current, total);
         Ok::<(), String>(())
     }.await;
@@ -176,7 +182,7 @@ pub async fn download(
         return result;
     }
     if let Some(stage) = temporary.take() {
-        stage.persist(output_path).map_err(|e| format!("Cannot finish download: {}",e.error))?;
+        stage.persist(output_path).map_err(|e| enrich_io_error("Cannot finish download.",&e.error))?;
     }
     Ok(())
 }
@@ -242,6 +248,27 @@ pub fn extract(from: &Path, to: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod download_tests {
+    #[test]
+    fn diagnostics_classify_only_typed_errors() {
+        use std::io::ErrorKind as E;
+        use super::{classify_io,IoFailure};
+        assert_eq!(classify_io("windows",E::Other,Some(112)),IoFailure::Space);
+        assert_eq!(classify_io("windows",E::Other,Some(39)),IoFailure::Space);
+        assert_eq!(classify_io("windows",E::PermissionDenied,Some(32)),IoFailure::Busy);
+        assert_eq!(classify_io("windows",E::Other,Some(33)),IoFailure::Busy);
+        assert_eq!(classify_io("windows",E::Other,Some(5)),IoFailure::Permission);
+        assert_eq!(classify_io("windows",E::PermissionDenied,Some(225)),IoFailure::Security);
+        assert_eq!(classify_io("windows",E::Other,Some(226)),IoFailure::Security);
+        assert_eq!(classify_io("linux",E::Other,Some(28)),IoFailure::Space);
+        assert_eq!(classify_io("linux",E::Other,Some(122)),IoFailure::Space);
+        assert_eq!(classify_io("linux",E::Other,Some(16)),IoFailure::Busy);
+        assert_eq!(classify_io("linux",E::Other,Some(26)),IoFailure::Busy);
+        assert_eq!(classify_io("linux",E::Other,Some(225)),IoFailure::Other);
+        assert_eq!(classify_io("windows",E::Other,None),IoFailure::Other);
+        let text=std::io::Error::new(E::Other,"Defender disk full error 225");
+        assert_eq!(classify_io("windows",text.kind(),text.raw_os_error()),IoFailure::Other);
+    }
+
     use super::*;
     use std::io::{Read, Write};
 

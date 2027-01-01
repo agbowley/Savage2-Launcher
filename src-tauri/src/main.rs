@@ -401,6 +401,17 @@ async fn download_and_install(
         sig_urls,
         &cancel_token
     ).await?;
+    if profile == "legacy" && recovery.was_interrupted {
+        // The old Legacy setup checks for an exe despite its known Start Menu
+        // exit error. An interrupted install can also leave an old exe; verify
+        // the official inventory before declaring recovery complete.
+        let platform = if cfg!(target_os = "linux") { "lr1/x86_64" } else { "wb6/i686" };
+        let manifest = format!("https://masterserver1.talesofnewerth.com/{platform}/legacy/manifest.json");
+        let verified = app_profile.patch_update(&app_handle, manifest, &cancel_token, true).await?;
+        if !verified.skipped.is_empty() {
+            return Err("Legacy recovery is incomplete. Verify Installation again before playing.".into());
+        }
+    }
     recovery.completed()?;
     Ok(installed)
 }

@@ -412,6 +412,7 @@ impl S2AppProfile {
         &self, app: &tauri::AppHandle, installer_path: &Path,
         installer_url: &str, cancel: &CancelToken,
         selected: Option<super::setup_reconcile::SignedIndex>,
+        staging: crate::lifecycle::OwnedStage,
     ) -> Result<Option<super::InstalledRelease>, String> {
         {
             let install_dir = self.get_folder();
@@ -423,6 +424,9 @@ impl S2AppProfile {
             let operation = crate::lifecycle::protect_current()?;
             tauri::async_runtime::spawn_blocking(move || {
                 let _operation = operation;
+                // The blocking setup owns its stage, even if the webview or
+                // IPC caller goes away while Windows starts elevation.
+                let _staging = staging;
                 let install_destination = install_dir.to_str().ok_or("Invalid install directory path")?
                     .trim_end_matches(['/', '\\']);
                 // IPC failure must not turn a successful install into a failure.
@@ -833,13 +837,10 @@ impl AppProfile for S2AppProfile {
             }
             Self::verify_installer(installer_path, installer_hash.as_deref(), cancel_token).await?;
 
-            // Verify the installer file actually exists after download
-            // (Windows Defender can quarantine .exe files immediately)
+            // A missing file alone does not prove an antivirus detection.
             if !installer_path.exists() {
                 return Err(format!(
-                    "Installer was downloaded but the file no longer exists at:\n{}\n\
-                    This is likely caused by Windows Defender or antivirus software quarantining the file. \
-                    Try adding an exclusion for the Savage 2 Launcher folder.",
+                    "The downloaded installer is no longer available at:\n{}\n\nCheck the drive and retry. If Windows Security shows a detection in Protection History, keep protection enabled and contact support.",
                     installer_path.display()
                 ));
             }
@@ -895,15 +896,13 @@ impl AppProfile for S2AppProfile {
                         }
                     }
                     if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
-                    installed_release = self.run_nsis_installer(app, installer_path, &zip_url, cancel_token, selected).await?;
+                    installed_release = self.run_nsis_installer(app, installer_path, &zip_url, cancel_token, selected, staging).await?;
                 }
                 #[cfg(not(windows))]
                 return Err("NSIS installers are only supported on Windows.".into());
             }
 
-            // Clean up installer
-            let _ = remove_file(installer_path);
-
+            // Its owning stage releases the installer only after setup finishes.
             // Ensure runtime dependencies (DirectX, VC++, .NET) are installed.
             // The NSIS installer may have handled these itself, but install()
             // checks before installing so this is safe to call unconditionally.

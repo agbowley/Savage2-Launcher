@@ -310,7 +310,7 @@ impl Patch<'_> {
 
         let declared = resp.content_length();
         let mut stream = resp.bytes_stream();
-        let mut file = File::create(stage).map_err(|e| format!("Cannot stage {rel_path}: {e}"))?;
+        let mut file = File::create(stage).map_err(|e| crate::utils::enrich_io_error(&format!("Cannot stage {rel_path}."),&e))?;
         let mut received = 0u64;
         loop {
             let next=read_attempt(self.cancel,async {stream.next().await.transpose()},&expected,exact,received).await?;
@@ -324,7 +324,7 @@ impl Patch<'_> {
                 break;
             }
             file.write_all(&bytes)
-                .map_err(|e| format!("Cannot write {rel_path}: {e}"))?;
+                .map_err(|e| crate::utils::enrich_io_error(&format!("Cannot write {rel_path}."),&e))?;
         }
         drop(file);
         if self.cancel.is_cancelled() {
