@@ -366,17 +366,46 @@ fn helper_security_code(windows: bool, successful: bool, stderr: &[u8]) -> Optio
 }
 
 fn helper_sha256(path: &Path, cancel: &CancelToken) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| io_message("Cannot open beta updater", &e))?;
+    let file = std::fs::File::open(path).map_err(|e| io_message("Cannot open beta updater", &e))?;
+    helper_sha256_reader(file, cancel)
+}
+
+fn helper_sha256_reader(mut file: impl Read, cancel: &CancelToken) -> Result<String, String> {
     let mut sha = Sha256::new();
     let mut bytes = [0u8; 64 * 1024];
+    let mut total = 0u64;
     loop {
         if cancel.is_cancelled() { return Err("CANCELLED".into()); }
         let count = file.read(&mut bytes).map_err(|e| io_message("Cannot read beta updater", &e))?;
         if count == 0 { break; }
+        total += count as u64;
+        if total > 32 << 20 {
+            return Err("The existing beta updater is unexpectedly large. Keep the file and contact support before repairing it.".into());
+        }
         sha.update(&bytes[..count]);
     }
     if cancel.is_cancelled() { return Err("CANCELLED".into()); }
     Ok(hex::encode(sha.finalize()))
+}
+
+// A readable mismatch is repairable; a security, sharing, permissions or
+// unexpected-layout error is not authorization to run another executable.
+#[cfg(windows)]
+fn installed_helper_matches(root: &Path, entry: &ManifestFile, cancel: &CancelToken) -> Result<Option<bool>, String> {
+    use std::os::windows::fs::MetadataExt;
+    let path = executable(root);
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_message("Cannot inspect beta updater", &e)),
+    };
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+        return Err("Cannot repair a non-regular beta updater.".into());
+    }
+    // Read even a truncated/differently sized helper so a blocked open/read
+    // cannot be mistaken for ordinary corruption and trigger bootstrap.
+    let digest = helper_sha256(&path, cancel)?;
+    Ok(Some(metadata.len() == entry.size && digest == entry.sha256))
 }
 
 fn installed_helper(root: &Path) -> Result<PathBuf, String> {
@@ -507,28 +536,31 @@ pub async fn bootstrap(
     if entry.size == 0 || entry.size > 32 << 20 {
         return Err("Invalid beta updater size.".into());
     }
-    let path = executable(root);
-    match path.symlink_metadata() {
+    #[cfg(windows)]
+    let prior = installed_helper_matches(root, entry, cancel)?;
+    #[cfg(windows)]
+    if prior == Some(true) { return Ok(None); }
+    #[cfg(not(windows))]
+    match executable(root).symlink_metadata() {
         Ok(m) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if !m.is_file() || m.file_attributes() & 0x400 != 0 {
-                    return Err("Cannot repair a non-regular beta updater.".into());
-                }
-            }
-            if m.is_file() && m.len() == entry.size && helper_sha256(&path,cancel)? == entry.sha256 {
+            if m.is_file() && m.len() == entry.size && helper_sha256(&executable(root),cancel)? == entry.sha256 {
                 return Ok(None);
             }
         }
-        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::NotFound =>
-            return Err(io_message("Cannot inspect beta updater", &e)),
         _ => {}
     }
     let base = manifest.strip_suffix("manifest.json").unwrap();
     let bytes = get(client, &format!("{base}files/{HELPER}"), entry.size, cancel,
         |current| emit(app, "downloading", current, entry.size, true)).await?;
     emit(app, "verifying", 0, 0, true);
+    #[cfg(windows)]
+    if prior.is_some() {
+        match installed_helper_matches(root, entry, cancel)? {
+            Some(true) => return Ok(None),
+            Some(false) => (),
+            None => return Err("The beta updater disappeared during verification. Check the drive and Windows Security Protection History; keep protection enabled and contact support if a file was blocked.".into()),
+        }
+    }
     seed_helper(root, &bytes, entry)
 }
 
@@ -929,6 +961,59 @@ mod tests {
         assert!(seed_helper(root,bytes,&entry).is_err());
         assert!(executable(root).is_dir());
         assert_eq!(root.read_dir().unwrap().count(),1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_windows_repair_distinguishes_readable_corruption_from_denied_access() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir=tempfile::tempdir().unwrap();
+        let root=dir.path();
+        let official=b"official fixture";
+        let entry=ManifestFile { size:official.len() as u64,sha256:hex::encode(Sha256::digest(official)) };
+        let cancel=CancelToken::new();
+        assert_eq!(installed_helper_matches(root,&entry,&cancel).unwrap(),None);
+        let path=executable(root);
+        for candidate in [&official[..5], &b"altered! fixture"[..], &official[..]] {
+            std::fs::write(&path,candidate).unwrap();
+            assert_eq!(installed_helper_matches(root,&entry,&cancel).unwrap(),Some(candidate==official));
+            assert_eq!(std::fs::read(&path).unwrap(),candidate);
+        }
+        // A mismatched length must not trigger official bootstrap if the
+        // existing executable cannot be even opened/read.
+        std::fs::write(&path,&official[..5]).unwrap();
+        let held=std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&path).unwrap();
+        assert!(installed_helper_matches(root,&entry,&cancel).is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(),&official[..5]);
+        let staged=seed_helper(root,official,&entry).unwrap().unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(),official);
+        assert_eq!(std::fs::read(&path).unwrap(),&official[..5]);
+        drop(staged);
+        assert_eq!(root.read_dir().unwrap().count(),1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_read_security_or_permission_errors_are_not_mismatch() {
+        struct Fault(i32);
+        impl Read for Fault {
+            fn read(&mut self,_:&mut [u8])->std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(self.0))
+            }
+        }
+        let cancel=CancelToken::new();
+        for code in [5,32,225,226] {
+            let error=helper_sha256_reader(Fault(code),&cancel).unwrap_err();
+            if code >= 225 {
+                assert!(error.contains("Keep antivirus enabled"),"{error}");
+                assert!(error.contains("Do not restore or allow"),"{error}");
+            } else {
+                assert!(error.contains("Cannot read beta updater"),"{error}");
+            }
+        }
+        cancel.cancel();
+        assert_eq!(helper_sha256_reader(&b"fixture"[..],&cancel).unwrap_err(),"CANCELLED");
     }
 
     #[test]

@@ -1013,7 +1013,14 @@ impl AppProfile for S2AppProfile {
             if beta::managed_install(&game_folder) && beta::executable(&game_folder).is_file() {
                 #[cfg(target_os = "linux")]
                 return beta::run_managed_linux(game_folder, &manifest_url, app, cancel_token, false, force_full_check).await;
-                #[cfg(not(target_os = "linux"))]
+                // Explicit Windows verification must not try to execute a
+                // damaged installed helper. Authenticate the selected release
+                // below and use its existing signed bootstrap path if needed.
+                #[cfg(windows)]
+                if !force_full_check {
+                    return beta::run(game_folder, &manifest_url, app, cancel_token, None, false).await;
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 return beta::run(game_folder, &manifest_url, app, cancel_token, None, force_full_check).await;
             }
         }
