@@ -13,6 +13,101 @@ use std::{
 const FILES_AT_ONCE: usize = 8;
 const LARGE_FILE: u64 = 5_000_000;
 
+// One bounded retry for the official immutable Stable publication only.
+// A failed attempt's unverified partial is never treated as a valid resume.
+fn retryable_base(base: &str) -> bool {
+    let Some(folder) = base.strip_suffix("files/") else { return false };
+    if super::stable_archive::target_url(&format!("{folder}manifest.json"), "game/resources0.s2z").is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    if reqwest::Url::parse(base).is_ok_and(|url| url.scheme()=="http" && url.host_str()==Some("127.0.0.1")) {
+        return true;
+    }
+    false
+}
+
+struct AttemptError {
+    message: String,
+    retry_after: Option<Duration>,
+    received: u64,
+}
+impl From<String> for AttemptError {
+    fn from(message: String) -> Self { Self { message, retry_after: None, received: 0 } }
+}
+impl From<&str> for AttemptError {
+    fn from(message: &str) -> Self { message.to_owned().into() }
+}
+impl AttemptError {
+    fn transient(message: String, received: u64, delay: Duration) -> Self {
+        Self { message, retry_after: Some(delay), received }
+    }
+}
+
+fn retry_status(code: u16, headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if !matches!(code, 408 | 429 | 500 | 502 | 503 | 504) { return None; }
+    if let Some(value) = headers.get(reqwest::header::RETRY_AFTER) {
+        // Don't ignore server throttling or hold up the whole launcher for a
+        // long Retry-After. Only short explicit waits are eligible.
+        let seconds = value.to_str().ok()?.parse::<u64>().ok()?;
+        return (seconds <= 2).then(|| Duration::from_secs(seconds));
+    }
+    Some(Duration::from_millis(if code == 429 { 1000 } else { 250 }))
+}
+
+fn transient_network(error: &reqwest::Error, expected: &reqwest::Url, after_headers: bool) -> bool {
+    if error.is_builder() || error.is_redirect() || error.is_status() {
+        return false;
+    }
+    // No speculative retry of certificate/permission/configuration errors.
+    // Reqwest "connect" alone also includes TLS validation failures.
+    if !after_headers && error.url() != Some(expected) { return false; }
+    if error.is_timeout() || (after_headers && error.is_body() && !error.is_decode()) { return true; }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(io.kind(), std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::TimedOut | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected) {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
+}
+
+async fn read_attempt<T>(
+    cancel: &CancelToken,
+    future: impl std::future::Future<Output=Result<T,reqwest::Error>>,
+    expected: &reqwest::Url,
+    after_headers: bool,
+    received: u64,
+) -> Result<T,AttemptError> {
+    // Preserve the existing cancellation path, but keep the typed reqwest
+    // error instead of relying on a user-facing error string.
+    let result = crate::utils::download_read(Some(cancel), async {
+        Ok::<_,reqwest::Error>(future.await)
+    }).await?;
+    result.map_err(|error| {
+        let message = format!("Download interrupted. Check your connection and retry. {error}");
+        if transient_network(&error, expected, after_headers) {
+            AttemptError::transient(message, received, Duration::from_millis(250))
+        } else { message.into() }
+    })
+}
+
+async fn retry_wait(cancel: &CancelToken, delay: Duration) -> Result<(),String> {
+    let until=Instant::now()+delay;
+    loop {
+        if cancel.is_cancelled() { return Err("CANCELLED".into()); }
+        let remaining=until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Ok(()); }
+        tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+    }
+}
+
 /// Received means actual network bytes, including failed transfers and archive metadata.
 /// Total changes for a legacy missing/wrong-size response, not the amount downloaded.
 pub(super) struct Progress<'a> {
@@ -46,6 +141,16 @@ impl<'a> Progress<'a> {
                 .ok_or("Invalid download size")?;
         (self.report)(s.0, s.1);
         s.2 = Instant::now();
+        Ok(())
+    }
+
+    fn retry_received(&self, received: u64) -> Result<(),String> {
+        let mut s=self.state.lock().unwrap();
+        // The first partial response was real network traffic. Increase the
+        // remaining estimate by those bytes rather than resetting progress.
+        s.1=s.1.checked_add(received).ok_or("Invalid download size")?;
+        (self.report)(s.0,s.1);
+        s.2=Instant::now();
         Ok(())
     }
 
@@ -160,31 +265,56 @@ impl Patch<'_> {
         stage: &Path,
         progress: &Progress<'_>,
     ) -> Result<bool, String> {
+        let retry = self.pinned && retryable_base(self.base_url);
+        for attempt in 0..=1 {
+            match self.full_attempt(rel_path,size,stage,progress).await {
+                Ok(value) => return Ok(value),
+                Err(error) if retry && attempt==0 && error.retry_after.is_some() => {
+                    // Only a typed transient network/status failure retries.
+                    // The next request truncates this unverified staging file.
+                    progress.retry_received(error.received)?;
+                    log::warn!("[stable_patch] retrying immutable file {rel_path} received_bytes={}",error.received);
+                    retry_wait(self.cancel,error.retry_after.unwrap()).await?;
+                }
+                Err(error) => return Err(error.message),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn full_attempt(
+        &self, rel_path:&str, size:u64, stage:&Path, progress:&Progress<'_>,
+    ) -> Result<bool, AttemptError> {
         let url = format!("{}{}", self.base_url, rel_path.replace('\\', "/"));
-        let resp =
-            crate::utils::download_read(Some(self.cancel), self.client.get(&url).send()).await?;
+        let expected=reqwest::Url::parse(&url).map_err(|e| format!("Invalid download URL: {e}"))?;
+        let resp=read_attempt(self.cancel,self.client.get(expected.clone()).send(),&expected,false,0).await?;
+        let exact=resp.url()==&expected;
         if !resp.status().is_success() {
+            let code=resp.status().as_u16();
+            if exact {
+                if let Some(delay)=retry_status(code,resp.headers()) {
+                    return Err(AttemptError::transient(format!("Download failed with HTTP {code} for {url}."),0,delay));
+                }
+            }
             let code = resp.status().as_u16();
             if (400..500).contains(&code) {
                 if self.pinned {
-                    return Err(format!("FILE_UNAVAILABLE:{code}:{url}"));
+                    return Err(format!("FILE_UNAVAILABLE:{code}:{url}").into());
                 }
                 eprintln!("[patch_update] Skipping unavailable file {rel_path} ({code})");
                 progress.skipped(size, 0)?;
                 return Ok(false);
             }
-            return Err(format!("Download failed with HTTP {code} for {url}."));
+            return Err(format!("Download failed with HTTP {code} for {url}.").into());
         }
 
         let declared = resp.content_length();
         let mut stream = resp.bytes_stream();
         let mut file = File::create(stage).map_err(|e| format!("Cannot stage {rel_path}: {e}"))?;
         let mut received = 0u64;
-        while let Some(bytes) = crate::utils::download_read(Some(self.cancel), async {
-            stream.next().await.transpose()
-        })
-        .await?
-        {
+        loop {
+            let next=read_attempt(self.cancel,async {stream.next().await.transpose()},&expected,exact,received).await?;
+            let Some(bytes)=next else { break };
             received = received
                 .checked_add(bytes.len() as u64)
                 .ok_or("Invalid download size")?;
@@ -201,6 +331,9 @@ impl Patch<'_> {
             return Err("CANCELLED".into());
         }
         if received <= size && declared.is_some_and(|n| n != received) {
+            if exact && declared==Some(size) && received<size {
+                return Err(AttemptError::transient("Download interrupted. The response ended before the file was downloaded.".into(),received,Duration::from_millis(250)));
+            }
             return Err("The response ended before the file was downloaded.".into());
         }
         let matches = received == size
@@ -209,7 +342,7 @@ impl Patch<'_> {
             if self.pinned {
                 return Err(format!(
                     "Snapshot file failed SHA-256 verification: {rel_path}"
-                ));
+                ).into());
             }
             eprintln!("[patch_update] Skipping size or hash mismatch for {rel_path}");
             progress.skipped(size, received)?;
@@ -243,6 +376,9 @@ mod tests {
         Undersize,
         CutOff,
         Stall,
+        ServiceOnce,
+        CutOffOnce,
+        ServiceAlways,
     }
 
     #[derive(Default)]
@@ -252,6 +388,7 @@ mod tests {
         running: AtomicUsize,
         most: AtomicUsize,
         beside_large: AtomicUsize,
+        fault_hits: AtomicUsize,
     }
 
     struct Fixture {
@@ -447,9 +584,19 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(delay));
         seen.running.fetch_sub(1, Ordering::SeqCst);
-        let fault = fault
+        let mut fault = fault
             .filter(|(file, _)| *file == name)
             .map(|(_, fault)| fault);
+        if let Some(f) = fault {
+            let hit = seen.fault_hits.fetch_add(1,Ordering::SeqCst);
+            fault=match f {
+                Fault::ServiceOnce | Fault::CutOffOnce if hit>0 => None,
+                _ => Some(f),
+            };
+        }
+        if matches!(fault,Some(Fault::ServiceOnce | Fault::ServiceAlways)) {
+            return stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").ok();
+        }
         if fault == Some(Fault::Missing) {
             return stream
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
@@ -471,7 +618,7 @@ mod tests {
             data.len()
         )
         .ok()?;
-        if matches!(fault, Some(Fault::CutOff | Fault::Stall)) {
+        if matches!(fault, Some(Fault::CutOff | Fault::CutOffOnce | Fault::Stall)) {
             stream.write_all(&data[..500]).ok()?;
             if fault == Some(Fault::Stall) {
                 std::thread::sleep(Duration::from_secs(4));
@@ -541,7 +688,48 @@ mod tests {
             assert!(error.starts_with(message), "{error}");
             assert!(f.installed() < 62);
             assert!(!f.dir.path().join(FILE).exists());
+            if matches!(fault,Fault::Missing | Fault::WrongBytes | Fault::Oversize | Fault::Undersize) {
+                assert_eq!(f.seen.fault_hits.load(Ordering::SeqCst),1,"don't retry unavailable/invalid content");
+            }
         }
+    }
+
+    #[test]
+    fn one_transient_response_is_retried_with_truthful_bytes() {
+        for fault in [Fault::ServiceOnce,Fault::CutOffOnce] {
+            let f=Fixture::new(0,Some((FILE,fault)));
+            let (result,reports)=f.run(FILES_AT_ONCE,true,&CancelToken::new());
+            assert!(result.is_ok(),"{result:?}");
+            assert_eq!(f.installed(),62);
+            assert_eq!(f.seen.fault_hits.load(Ordering::SeqCst),2);
+            assert_eq!(f.seen.requests.load(Ordering::SeqCst),63);
+            let all=f.files.values().map(|d|d.len() as u64).sum::<u64>();
+            let (actual,total)=*reports.last().unwrap();
+            assert_eq!(actual,total);
+            if fault==Fault::ServiceOnce {assert_eq!(actual,all);} else {assert!(actual>all && actual<=all+500);}
+        }
+        let f=Fixture::new(0,Some((FILE,Fault::ServiceAlways)));
+        assert!(f.run(FILES_AT_ONCE,true,&CancelToken::new()).0.is_err());
+        assert_eq!(f.seen.fault_hits.load(Ordering::SeqCst),2,"bounded attempts");
+        assert!(!f.dir.path().join(FILE).exists());
+        let f=Fixture::new(0,Some((FILE,Fault::ServiceOnce)));
+        assert!(f.run(FILES_AT_ONCE,false,&CancelToken::new()).0.is_err());
+        assert_eq!(f.seen.fault_hits.load(Ordering::SeqCst),1,"legacy mutable requests never retried");
+    }
+
+    #[test]
+    fn retry_scope_and_server_backoff_are_exact() {
+        assert!(retryable_base("https://masterserver1.talesofnewerth.com/wb6/i686/releases/latest/123-1/files/"));
+        for base in ["https://example.com/wb6/i686/releases/latest/123-1/files/","https://masterserver1.talesofnewerth.com/wb6/i686/latest/files/","https://masterserver1.talesofnewerth.com/wb6/i686/releases/beta/123-1/files/"] {
+            assert!(!retryable_base(base));
+        }
+        let mut headers=reqwest::header::HeaderMap::new();
+        assert!(retry_status(503,&headers).is_some());
+        assert!(retry_status(404,&headers).is_none());
+        headers.insert(reqwest::header::RETRY_AFTER,"3".parse().unwrap());
+        assert!(retry_status(429,&headers).is_none());
+        headers.insert(reqwest::header::RETRY_AFTER,"1".parse().unwrap());
+        assert_eq!(retry_status(429,&headers),Some(Duration::from_secs(1)));
     }
 
     #[test]
