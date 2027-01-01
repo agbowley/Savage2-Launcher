@@ -160,7 +160,7 @@ fn run_elevated_and_wait(
                 return Err("Setup requests a Windows restart. Restart, then reopen the launcher to verify the installation.".into());
             }
             if beta_progress.is_some() && exit_code != 0 {
-                return Err(format!("Beta setup did not finish (code {exit_code}). Retry in the same folder to reuse verified files."));
+                return Err(format!("Beta setup stopped (code {exit_code}). Setup did not report a specific cause. Keep this folder to reuse verified files if you retry."));
             }
             if verified_vc.is_some() && vcredist::accepted_exit(exit_code) {
                 if exit_code == 3010 { log::warn!("VC++ runtime repair requires a Windows restart."); }
@@ -750,6 +750,13 @@ impl AppProfile for S2AppProfile {
     ) -> Result<(), String> {
         let zip_url = zip_urls.first().ok_or("Did not get any download URLs.")?;
         let sig_url = sig_urls.first();
+        #[cfg(windows)]
+        if self.beta && zip_url.ends_with(".exe") {
+            if let Some(message) = beta::space_message(&self.root_folder, zip_url, cancel_token).await {
+                return Err(message);
+            }
+            if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
+        }
         let installer_hash = if self.beta {
             Some(beta::installer_hash(zip_url, cancel_token).await?)
         } else { None };

@@ -20,6 +20,8 @@ pub mod beta;
 mod update_progress;
 #[cfg(target_os = "windows")]
 mod silent_setup;
+#[cfg(windows)]
+mod setup_space;
 
 /// Optional parameters for launching with a server connection.
 #[derive(Default, Clone, Debug, serde::Deserialize)]
